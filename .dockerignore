@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+/app
+/app.exe
+frontend
+node_modules
+public/build
+storage/framework
+storage/logs
+*.log

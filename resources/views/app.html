@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="h-full">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="csrf-token" content="{{csrfToken}}">
+        <link rel="icon" href="/favicon.ico">
+        <link rel="preconnect" href="https://fonts.bunny.net">
+        <link rel="stylesheet" href="https://fonts.bunny.net/css?family=courier-prime:400,700|inter:400,500,600|nunito-sans:400,600,700,800">
+        {{viteReactRefresh}}
+        {{vite "resources/js/app.tsx"}}
+        {{.Head}}
+    </head>
+    <body class="min-h-full antialiased" style="font-family: 'Nunito Sans', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+        {{.Body}}
+    </body>
+</html>

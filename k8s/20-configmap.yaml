@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+    name: dotty-config
+    namespace: dotty
+data:
+    APP_ENV: 'production'
+    APP_DEBUG: 'false'
+    APP_URL: 'https://dotty.example.com'
+    CHAT_PUBLIC_URL: 'https://dotty.example.com'
+    SERVER_HOST: '0.0.0.0'
+    SERVER_PORT: '8000'
+    SEARXNG_URL: 'http://dotty-searxng:8080'
+    SEARXNG_ENGINES: 'google cse,360search'
+    SANDBOX_ENABLED: 'false'
+    CONTAINER_BIN: 'docker'

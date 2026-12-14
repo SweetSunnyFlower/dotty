@@ -1,0 +1,17 @@
+[Unit]
+Description=Dotty SearXNG search
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dotty
+Group=dotty
+EnvironmentFile=/opt/dotty/.env
+ExecStart=/usr/bin/docker run --rm --name dotty-searxng --publish 127.0.0.1:8080:8080 --volume /opt/dotty/deploy/searxng:/etc/searxng:ro --volume /var/lib/dotty/searxng-cache:/var/cache/searxng --env SEARXNG_BASE_URL=http://localhost:8080/ --env SEARXNG_SECRET=${SEARXNG_SECRET} docker.io/searxng/searxng:latest
+ExecStop=/usr/bin/docker stop dotty-searxng
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
