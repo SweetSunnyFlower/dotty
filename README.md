@@ -30,6 +30,24 @@ Go 进程负责：
 Composio 连接器没有迁移，相关操作会明确返回“未迁移”；GitHub App、SMTP、搜索和代码沙箱使用
 Go 原生实现。
 
+## 项目截图
+
+### 办公室
+
+![办公室与 Bot 聊天面板](docs/screenshots/office.png)
+
+### 创建工作空间
+
+![创建工作空间](docs/screenshots/create-workspace.png)
+
+### 任务看板
+
+![任务看板与任务详情](docs/screenshots/task-board.png)
+
+### 添加 Bot
+
+![添加 Bot 配置面板](docs/screenshots/add-bot.png)
+
 ## 本地开发
 
 要求：
@@ -44,6 +62,14 @@ Go 原生实现。
 cp .env.example .env
 ```
 
+首次运行前，先为应用密钥、PostgreSQL 连接和 DeepSeek API Key 填入可用值。使用数据库缓存时，运行迁移以创建应用所需的表：
+
+```bash
+go run . migrate
+```
+
+如果连接的是已有 Dotty 数据库，先运行 `go run . migrate:status` 检查迁移状态；不要对包含现有数据的数据库运行 `migrate:fresh`。
+
 最少的核心配置：
 
 ```dotenv
@@ -53,26 +79,37 @@ DEEPSEEK_API_KEY=...
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 ```
 
-启动 Web、worker 和 Vite：
+启动 Web、后台 worker 和 Vite：
 
 ```bash
 npm ci
 npm run dev
 ```
 
+`npm run dev` 会同时启动三个进程：Go Web 服务、Go 队列 worker 和 Vite 开发服务器。开发期间保持该终端运行；停止时按 Ctrl+C。只有 Web 服务在运行时，入队任务会留在队列中，不会被处理。
+
 也可以分开运行：
 
 ```bash
-npm run dev:vite
-go run .                 # Web，默认 http://localhost:8000
+npm run dev:vite         # Vite 前端开发服务器
+go run .                 # Go Web 服务，默认 http://127.0.0.1:8000
 go run . worker          # 后台 Agent worker
 ```
 
-已有 Dotty 数据库可以直接使用。新数据库执行：
+分开运行时，需要在两个终端分别启动 `go run .` 和 `go run . worker`；如果开发前端，再用第三个终端运行 `npm run dev:vite`。
+
+本地 PostgreSQL 尚未创建 Laravel 缓存表时，可临时用进程内缓存运行 Web 和 worker：
 
 ```bash
-go run . migrate --force
+CACHE_STORE=memory go run .
+CACHE_STORE=memory go run . worker
 ```
+
+`memory` 缓存只在各自进程内有效，重启后清空，不适合作为多进程或生产环境的共享缓存。长期使用数据库缓存时，应先确认迁移状态并完成所需迁移。
+
+已有 Dotty 数据库可以直接使用。新数据库先执行上面的 `go run . migrate`，再按需填充初始数据。不要在已有数据的数据库上执行 `migrate:fresh`，它会删除表和数据。
+
+健康检查地址为 `http://127.0.0.1:8000/up`。任务处理依赖 worker 常驻运行；生产环境应使用 systemd 或容器编排保持 Web 与 worker 进程运行。
 
 ## 前端
 
