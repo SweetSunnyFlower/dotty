@@ -5,10 +5,15 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+
+	"app/models"
+	"app/services"
 )
 
-func appendCapabilityTools(tools []AgentTool, chat *AgentContext, tc ToolContext) []AgentTool {
+func appendCapabilityTools(ctx context.Context, tools []AgentTool, chat *AgentContext, tc ToolContext) []AgentTool {
 	keys := map[string]bool{}
 	for _, key := range chat.Bot.ToolKeys {
 		keys[key] = true
@@ -93,6 +98,9 @@ func appendCapabilityTools(tools []AgentTool, chat *AgentContext, tc ToolContext
 			},
 		})
 	}
+	if services.From(ctx).SandboxEnabled {
+		tools = append(tools, runSandboxTaskTool(chat, tc))
+	}
 
 	if hasGitHubAppKey(chat.Bot.AppKeys) {
 		tools = append(tools, githubTools(chat, tc)...)
@@ -132,49 +140,38 @@ func canCode(chat *AgentContext) bool {
 
 func addWatch(ctx context.Context, chat *AgentContext, args map[string]any) (any, error) {
 	urlValue := stringArg(args, "url")
-	if _, err := validatePublicURL(urlValue); err != nil {
+	if _, err := validatePublicURL(ctx, urlValue); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	target := strings.TrimSpace(stringArg(args, "target"))
 	if target == "" {
 		target = "第一个可见价格"
 	}
-	var threshold any
+	var threshold *float64
 	if value, ok := args["threshold"].(float64); ok {
-		threshold = value
+		threshold = &value
 	}
-	id, err := db.SelectOne[string](ctx,
-		`insert into watches (workspace_id, bot_id, url, target, threshold)
-		 values (cast(? as uuid), cast(? as uuid), ?, ?, ?)
-		 returning id::text`,
-		chat.Bot.WorkspaceID, chat.Bot.ID, urlValue, target, threshold,
-	)
-	if err != nil {
+	watch := models.Watch{
+		WorkspaceID: chat.Bot.WorkspaceID, BotID: chat.Bot.ID, URL: urlValue,
+		Target: target, Threshold: threshold,
+	}
+	if err := model.Create(ctx, &watch); err != nil {
 		return map[string]any{"ok": false, "error": "添加价格监控失败。"}, nil
 	}
-	return map[string]any{"ok": true, "watchId": id, "url": urlValue, "threshold": threshold}, nil
+	return map[string]any{"ok": true, "watchId": watch.ID, "url": urlValue, "threshold": threshold}, nil
 }
 
 func checkWatches(ctx context.Context, chat *AgentContext, watchID string) (any, error) {
-	type watchRow struct {
-		ID        string   `db:"id"`
-		URL       string   `db:"url"`
-		Target    string   `db:"target"`
-		LastValue *float64 `db:"last_value"`
-		Threshold *float64 `db:"threshold"`
-	}
-	query := `select id::text, url, target, last_value::float8, threshold::float8
-	          from watches
-	          where workspace_id = cast(? as uuid) and bot_id = cast(? as uuid)`
-	args := []any{chat.Bot.WorkspaceID, chat.Bot.ID}
+	query := model.Query[models.Watch]().
+		WhereEq("workspace_id", chat.Bot.WorkspaceID).
+		WhereEq("bot_id", chat.Bot.ID)
 	if watchID != "" {
 		if _, err := uuid.Parse(watchID); err != nil {
 			return map[string]any{"ok": false, "error": "价格监控不存在。"}, nil
 		}
-		query += ` and id = cast(? as uuid)`
-		args = append(args, watchID)
+		query = query.WhereEq("id", watchID)
 	}
-	watches, err := db.Select[watchRow](ctx, query, args...)
+	watches, err := query.Get(ctx)
 	if err != nil {
 		return map[string]any{"ok": false, "error": "读取价格监控失败。"}, nil
 	}
@@ -190,11 +187,10 @@ func checkWatches(ctx context.Context, chat *AgentContext, watchID string) (any,
 		prices := findPrices(text)
 		value := firstPriceValue(prices)
 		crossed := value != nil && watch.Threshold != nil && *value <= *watch.Threshold
-		_, _ = db.Exec(ctx,
-			`update watches set last_value = ?, last_checked_at = now()
-			 where id = cast(? as uuid) and workspace_id = cast(? as uuid)`,
-			value, watch.ID, chat.Bot.WorkspaceID,
-		)
+		_, _ = model.Query[models.Watch]().
+			WhereEq("id", watch.ID).
+			WhereEq("workspace_id", chat.Bot.WorkspaceID).
+			Update(ctx, db.Values{"last_value": value, "last_checked_at": date.Now(ctx)})
 		checked = append(checked, map[string]any{
 			"watchId": watch.ID, "url": watch.URL, "prices": prices,
 			"value": value, "threshold": watch.Threshold, "crossed": crossed,

@@ -54,7 +54,7 @@ export function BoardDialog() {
                         <p className="mt-1 font-mono text-[12.5px] text-ink-muted">
                             {total === 0
                                 ? '还没有任务。在办公室底部给总控 Bot 分配工作，它规划的任务会显示在这里。'
-                                : `共 ${total} 个任务 · 拖动卡片改变状态 · 点击卡片查看详情`}
+                                : `共 ${total} 个任务 · 可拖到“已完成”或重新排队 · 点击卡片查看详情`}
                         </p>
                     </div>
                     <button

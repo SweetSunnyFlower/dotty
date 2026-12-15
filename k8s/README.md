@@ -1,17 +1,24 @@
 # Dotty on Kubernetes
 
-清单描述的是完整的新集群部署：一个 Go Web Deployment、一个 worker Deployment、PostgreSQL、
-SearXNG，以及 Prometheus/Grafana/Loki。生产环境通常由外部 PostgreSQL 托管，不要为了使用本目录而
-覆盖已有数据库。
+清单描述的是完整部署：Go Web、Laravel Queue worker、Laravel Scheduler、Laravel Reverb、PostgreSQL、
+SearXNG，以及 Prometheus/Grafana/Loki。生产环境通常使用外部 PostgreSQL 与托管 Reverb；不要为了
+使用本目录而覆盖已有数据库。
 
 ## 构建与加载镜像
 
+Reverb 的公开连接参数在 Vite 构建时写入前端资源：
+
 ```bash
-docker build -t dotty-app:dev .
+docker build \
+  --build-arg VITE_REVERB_APP_KEY=replace-with-public-reverb-key \
+  --build-arg VITE_REVERB_HOST=dotty.example.com \
+  --build-arg VITE_REVERB_PORT=443 \
+  --build-arg VITE_REVERB_SCHEME=https \
+  -t dotty-app:dev .
 minikube image load dotty-app:dev
 ```
 
-## 第一次部署
+## 首次部署与升级
 
 复制密钥模板并替换全部占位值：
 
@@ -19,8 +26,8 @@ minikube image load dotty-app:dev
 cp k8s/10-secret.example.yaml k8s/10-secret.yaml
 ```
 
-`k8s/10-secret.yaml` 不应提交到版本库。修改 `k8s/20-configmap.yaml` 中的
-`APP_URL` 与 `CHAT_PUBLIC_URL`，然后按顺序执行：
+`k8s/10-secret.yaml` 不应提交到版本库。修改 `k8s/20-configmap.yaml` 中的 `APP_URL`、域名和
+Reverb 公开配置，并确保与镜像构建参数一致。然后按顺序执行：
 
 ```bash
 kubectl apply -f k8s/00-namespace.yaml
@@ -33,10 +40,16 @@ kubectl apply -f k8s/50-migrate-job.yaml
 kubectl wait -n dotty --for=condition=complete job/dotty-migrate --timeout=300s
 kubectl apply -f k8s/60-web.yaml
 kubectl apply -f k8s/70-worker.yaml
+kubectl apply -f k8s/75-scheduler.yaml
+kubectl apply -f k8s/76-reverb.yaml
 ```
 
-全新数据库需要迁移 Job。连接已有 Dotty 数据库时，把 Secret 中的 `DATABASE_URL` 指向外部数据库，
-并跳过 `30-postgres.yaml` 与 `50-migrate-job.yaml`。
+升级时重新构建镜像并重跑迁移 Job。迁移是前向的，不会删除已有业务数据。连接已有 Dotty 数据库时，把
+Secret 中的 `DATABASE_URL` 指向外部数据库，跳过 `30-postgres.yaml`，但仍应运行指向该数据库的迁移 Job。
+生产环境建议把 `REVERB_*` 指向托管 Reverb，并可移除 `76-reverb.yaml`。
+
+邮件通过 ConfigMap 中的 `MAIL_MAILER=qq`、`MAIL_FROM_ADDRESS`、`MAIL_FROM_NAME` 和 Secret 中的 `MAIL_PASSWORD` 发送；`MAIL_PASSWORD` 填写 QQ 邮箱授权码，不是登录密码。
+GitHub App 与企业微信、钉钉、飞书渠道都在网页“设置”中配置并保存到数据库，不需要写入 ConfigMap。
 
 访问 Web：
 

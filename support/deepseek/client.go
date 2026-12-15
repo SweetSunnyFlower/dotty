@@ -1,17 +1,15 @@
 package deepseek
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
+
+	"go.laravel.com/httpclient"
 )
 
 type Message struct {
@@ -61,7 +59,7 @@ type StepResult struct {
 type Client struct {
 	apiKey  string
 	baseURL string
-	http    *http.Client
+	timeout time.Duration
 }
 
 type APIError struct {
@@ -108,7 +106,7 @@ func New(apiKey, baseURL string) *Client {
 	return &Client{
 		apiKey:  strings.TrimSpace(apiKey),
 		baseURL: baseURL,
-		http:    &http.Client{},
+		timeout: 5 * time.Minute,
 	}
 }
 
@@ -130,17 +128,7 @@ func (c *Client) StreamStep(
 	if model != "deepseek-reasoner" {
 		model = "deepseek-chat"
 	}
-	payload, err := json.Marshal(request{
-		Model:    model,
-		Messages: messages,
-		Tools:    tools,
-		Stream:   true,
-	})
-	if err != nil {
-		return StepResult{}, err
-	}
-
-	response, err := c.open(ctx, payload)
+	response, err := c.open(ctx, request{Model: model, Messages: messages, Tools: tools, Stream: true})
 	if err != nil {
 		return StepResult{}, err
 	}
@@ -148,19 +136,15 @@ func (c *Client) StreamStep(
 
 	result := StepResult{}
 	toolCalls := map[int]*ToolCall{}
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
+	for event, err := range httpclient.Events(response.Body) {
+		if err != nil {
+			return result, err
+		}
+		if event.Data == "" || event.Data == "[DONE]" {
 			continue
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
-			continue
-		}
-		var part chunk
-		if err := json.Unmarshal([]byte(data), &part); err != nil {
+		part, err := event.JSON[chunk]()
+		if err != nil {
 			return result, fmt.Errorf("解析 DeepSeek 流失败: %w", err)
 		}
 		if part.Usage != nil {
@@ -205,10 +189,6 @@ func (c *Client) StreamStep(
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return result, err
-	}
-
 	indexes := make([]int, 0, len(toolCalls))
 	for index := range toolCalls {
 		indexes = append(indexes, index)
@@ -224,40 +204,26 @@ func (c *Client) StreamStep(
 	return result, nil
 }
 
-func (c *Client) open(ctx context.Context, payload []byte) (*http.Response, error) {
+func (c *Client) open(ctx context.Context, payload request) (*http.Response, error) {
 	endpoint := c.baseURL + "/chat/completions"
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			delay := time.Duration(attempt) * 500 * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(delay):
+	response, err := httpclient.Token(c.apiKey).
+		Accept("text/event-stream").
+		Timeout(c.timeout).
+		Retry(3, 500*time.Millisecond, time.Second).
+		RetryWhen(func(err error, _ int) bool {
+			if failed, ok := errors.AsType[*httpclient.StatusError](err); ok {
+				return failed.Response.Status == http.StatusTooManyRequests || failed.Response.Status >= 500
 			}
+			_, retry := errors.AsType[*httpclient.ConnectionError](err)
+			return retry
+		}).
+		JSON(payload).
+		Stream(ctx, http.MethodPost, endpoint)
+	if err != nil {
+		if failed, ok := errors.AsType[*httpclient.StatusError](err); ok {
+			return nil, &APIError{Status: failed.Response.Status, Message: strings.TrimSpace(failed.Response.Text())}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
-		res, err := c.http.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			return res, nil
-		}
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 16*1024))
-		res.Body.Close()
-		apiErr := &APIError{Status: res.StatusCode, Message: strings.TrimSpace(string(body))}
-		lastErr = apiErr
-		if res.StatusCode != http.StatusTooManyRequests && res.StatusCode < 500 {
-			return nil, apiErr
-		}
+		return nil, err
 	}
-	return nil, lastErr
+	return response, nil
 }

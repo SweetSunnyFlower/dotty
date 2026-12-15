@@ -1,22 +1,24 @@
 package actions
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+	"go.laravel.com/process"
 
+	"app/models"
 	"app/services"
 	"app/support/deepseek"
 	"app/support/githubapp"
@@ -24,12 +26,10 @@ import (
 
 const perRunCapCents = 200
 
-type codeSession struct {
-	root         string
+type sandboxSession struct {
 	workspace    string
 	container    string
 	containerBin string
-	image        string
 	runtime      string
 }
 
@@ -137,31 +137,38 @@ func executeCodeRun(ctx context.Context, chat *AgentContext, tc ToolContext, arg
 		return map[string]any{"ok": false, "error": "今日工程额度已用完，请明天再试或提高额度。"}, nil
 	}
 
-	var taskID any
+	var taskID, jobID *string
 	if tc.TaskID != "" {
-		taskID = tc.TaskID
+		taskID = &tc.TaskID
 	}
-	codeRunID, err := db.SelectOne[string](ctx,
-		`insert into code_runs (
-		   workspace_id, task_id, bot_id, job_id, repo, issue_number, pr_number, instructions
-		 ) values (
-		   cast(? as uuid), cast(? as uuid), cast(? as uuid), ?, ?, ?, ?, ?
-		 ) returning id::text`,
-		chat.Bot.WorkspaceID, taskID, chat.Bot.ID, tc.RunID, full,
-		nullablePositive(issueNumber), nullablePositive(prNumber), truncateRunes(instructions, 20000),
-	)
-	if err != nil {
+	if tc.RunID != "" {
+		jobID = &tc.RunID
+	}
+	var issuePtr, prPtr *int
+	if issueNumber > 0 {
+		issuePtr = &issueNumber
+	}
+	if prNumber > 0 {
+		prPtr = &prNumber
+	}
+	botID := chat.Bot.ID
+	codeRun := models.CodeRun{
+		WorkspaceID: chat.Bot.WorkspaceID, TaskID: taskID, BotID: &botID, JobID: jobID,
+		Repo: full, IssueNumber: issuePtr, PRNumber: prPtr,
+		Instructions: truncateRunes(instructions, 20000), Status: "running",
+	}
+	if err := model.Create(ctx, &codeRun); err != nil {
 		return map[string]any{"ok": false, "error": "启动代码运行失败，请稍后重试。"}, nil
 	}
+	codeRunID := codeRun.ID
 
 	costCents := 0.0
 	steps := 0
 	fail := func(message string) (any, error) {
-		_, _ = db.Exec(ctx,
-			`update code_runs set status = 'failed', error = ?, steps = ?, cost_cents = ?, finished_at = now()
-			 where id = cast(? as uuid)`,
-			truncateRunes(message, 2000), steps, costCents, codeRunID,
-		)
+		_, _ = model.Query[models.CodeRun]().WhereEq("id", codeRunID).Update(ctx, db.Values{
+			"status": "failed", "error": truncateRunes(message, 2000), "steps": steps,
+			"cost_cents": costCents, "finished_at": date.Now(ctx),
+		})
 		_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID, "code_run_failed",
 			truncateRunes("代码运行失败："+message, 500))
 		return map[string]any{"ok": false, "error": message, "costCents": costCents}, nil
@@ -187,8 +194,8 @@ func executeCodeRun(ctx context.Context, chat *AgentContext, tc ToolContext, arg
 		return fail("配置沙箱排除规则失败：" + err.Error())
 	}
 	if prNumber > 0 {
-		_, _ = git(repoDir, basic, "fetch", "--depth", "1", "origin", cloneRef)
-		_, _ = git(repoDir, basic, "checkout", cloneRef)
+		_, _ = runGit(ctx, repoDir, basic, "fetch", "--depth", "1", "origin", cloneRef)
+		_, _ = runGit(ctx, repoDir, basic, "checkout", cloneRef)
 	}
 
 	contextText := instructions
@@ -204,37 +211,23 @@ func executeCodeRun(ctx context.Context, chat *AgentContext, tc ToolContext, arg
 		}
 	}
 	if prNumber > 0 {
-		preview, err := pullRequestPreview(ctx, githubRepoAuth{token: readToken, owner: owner, name: name, full: full}, prNumber, "squash")
+		preview, err := pullRequestPreview(ctx, githubRepoAuth{token: readToken, owner: owner, name: name, full: full, client: client}, prNumber, "squash")
 		if err == nil {
 			contextText += fmt.Sprintf("\n\nPull Request #%d: %v", prNumber, preview["title"])
 		}
 	}
 
-	image, runtimeName := sandboxImage(repoDir, *svc)
-	containerName := "dotty-code-" + randomHex(6)
-	containerArgs := []string{
-		"run", "-d", "--name", containerName,
-		"--network", "none", "--memory", "2g", "--cpus", "1", "--pids-limit", "256",
-		"--read-only", "--tmpfs", "/tmp:rw,size=512m",
-		"--security-opt", "no-new-privileges", "--cap-drop", "ALL",
-		"--env", "HOME=/tmp/home",
-		"-v", repoDir + ":/workspace", "-w", "/workspace", image,
-		"sh", "-c", "mkdir -p /tmp/home && exec tail -f /dev/null",
-	}
-	if output, err := exec.CommandContext(ctx, svc.ContainerBin, containerArgs...).CombinedOutput(); err != nil {
-		return fail("启动代码沙箱失败：" + strings.TrimSpace(string(output)))
-	}
-	session := codeSession{
-		root: root, workspace: repoDir, container: containerName,
-		containerBin: svc.ContainerBin, image: image, runtime: runtimeName,
-	}
-	defer exec.Command(svc.ContainerBin, "rm", "-f", containerName).Run()
-
-	summary, err := codeAgentLoop(ctx, session, chat, contextText, &steps, &costCents)
+	session, err := startSandboxContainer(ctx, *svc, repoDir, "dotty-code")
 	if err != nil {
 		return fail(err.Error())
 	}
-	testCommand := detectTestCommand(session)
+	defer session.stop(ctx)
+
+	summary, err := codeAgentLoop(ctx, session, chat, codeRunID, contextText, remaining, &steps, &costCents)
+	if err != nil {
+		return fail(err.Error())
+	}
+	testCommand := detectTestCommand(ctx, session)
 	tests := "none"
 	testOutput := ""
 	if testCommand != "" {
@@ -247,16 +240,15 @@ func executeCodeRun(ctx context.Context, chat *AgentContext, tc ToolContext, arg
 		}
 	}
 
-	if _, err := git(repoDir, "", "add", "-A"); err != nil {
+	if _, err := runGit(ctx, repoDir, "", "add", "-A"); err != nil {
 		return fail("收集代码变更失败：" + err.Error())
 	}
-	statusOutput, _ := git(repoDir, "", "status", "--porcelain")
+	statusOutput, _ := runGit(ctx, repoDir, "", "status", "--porcelain")
 	if strings.TrimSpace(statusOutput) == "" {
-		_, _ = db.Exec(ctx,
-			`update code_runs set status = 'no_changes', tests = ?, test_command = ?, test_output = ?,
-			 summary = ?, steps = ?, cost_cents = ?, finished_at = now() where id = cast(? as uuid)`,
-			tests, testCommand, testOutput, truncateRunes(summary, 8000), steps, costCents, codeRunID,
-		)
+		_, _ = model.Query[models.CodeRun]().WhereEq("id", codeRunID).Update(ctx, db.Values{
+			"status": "no_changes", "tests": tests, "test_command": testCommand, "test_output": testOutput,
+			"summary": truncateRunes(summary, 8000), "steps": steps, "cost_cents": costCents, "finished_at": date.Now(ctx),
+		})
 		return map[string]any{
 			"ok": true, "status": "no_changes", "summary": summary, "tests": tests,
 			"costCents": costCents,
@@ -264,7 +256,7 @@ func executeCodeRun(ctx context.Context, chat *AgentContext, tc ToolContext, arg
 		}, nil
 	}
 
-	filesChanged, additions, deletions := diffStats(repoDir)
+	filesChanged, additions, deletions := diffStats(ctx, repoDir)
 	branch := existingPRBranch
 	if branch == "" {
 		slug := slugify(truncateRunes(strings.Split(instructions, "\n")[0], 40))
@@ -274,10 +266,10 @@ func executeCodeRun(ctx context.Context, chat *AgentContext, tc ToolContext, arg
 		}
 		branch = "dotty/" + slug + "-" + suffix
 	}
-	if _, err := git(repoDir, "", "checkout", "-B", branch); err != nil {
+	if _, err := runGit(ctx, repoDir, "", "checkout", "-B", branch); err != nil {
 		return fail("创建分支失败：" + err.Error())
 	}
-	if _, err := git(repoDir, "",
+	if _, err := runGit(ctx, repoDir, "",
 		"-c", "user.name=Dotty", "-c", "user.email=dotty@users.noreply.github.com",
 		"commit", "-m", "Dotty: "+truncateRunes(strings.Split(instructions, "\n")[0], 72)); err != nil {
 		return fail("提交代码失败：" + err.Error())
@@ -305,13 +297,12 @@ func executeCodeRun(ctx context.Context, chat *AgentContext, tc ToolContext, arg
 		prNumber = created.Number
 		prURL = created.HTMLURL
 	}
-	_, _ = db.Exec(ctx,
-		`update code_runs set status = 'succeeded', branch = ?, pr_number = ?, pr_url = ?, pr_state = 'open',
-		 tests = ?, test_command = ?, test_output = ?, summary = ?, files_changed = ?, additions = ?,
-		 deletions = ?, steps = ?, cost_cents = ?, finished_at = now() where id = cast(? as uuid)`,
-		branch, nullablePositive(prNumber), prURL, tests, testCommand, testOutput,
-		truncateRunes(summary, 8000), filesChanged, additions, deletions, steps, costCents, codeRunID,
-	)
+	_, _ = model.Query[models.CodeRun]().WhereEq("id", codeRunID).Update(ctx, db.Values{
+		"status": "succeeded", "branch": branch, "pr_number": nullablePositive(prNumber), "pr_url": prURL,
+		"pr_state": "open", "tests": tests, "test_command": testCommand, "test_output": testOutput,
+		"summary": truncateRunes(summary, 8000), "files_changed": filesChanged, "additions": additions,
+		"deletions": deletions, "steps": steps, "cost_cents": costCents, "finished_at": date.Now(ctx),
+	})
 	_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID, "code",
 		fmt.Sprintf("代码运行完成，Pull Request #%d", prNumber))
 	return map[string]any{
@@ -322,78 +313,31 @@ func executeCodeRun(ctx context.Context, chat *AgentContext, tc ToolContext, arg
 	}, nil
 }
 
-func codeAgentLoop(ctx context.Context, session codeSession, chat *AgentContext, task string, steps *int, cost *float64) (string, error) {
+func codeAgentLoop(ctx context.Context, session sandboxSession, chat *AgentContext, codeRunID, task string, budgetCents float64, steps *int, cost *float64) (string, error) {
 	system := fmt.Sprintf(`你是 Dotty 的工程 Bot，正在一个无网络的 %s 代码沙箱中工作。
 仓库位于 /workspace。请检查代码、完成修改并运行必要测试。只修改仓库内文件，不要尝试读取凭据或访问网络。
 完成后调用 finish 给出简短总结。`, session.runtime)
-	messages := []deepseek.Message{
-		{Role: "system", Content: system},
-		{Role: "user", Content: task},
-	}
-	tools := codeAgentTools()
-	lastText := ""
-	for *steps < 40 {
-		result, err := services.From(ctx).DeepSeek.StreamStep(ctx, chat.Bot.Model, messages, tools, nil, nil)
-		if err != nil {
-			return "", err
-		}
-		*steps++
-		*cost = round4(*cost + estimateStepCostCents(chat.Bot.Model, result.Usage))
-		lastText = result.Content
-		assistant := deepseek.Message{Role: "assistant"}
-		if result.Content != "" {
-			assistant.Content = result.Content
-		}
-		if len(result.ToolCalls) > 0 {
-			assistant.ToolCalls = result.ToolCalls
-		}
-		messages = append(messages, assistant)
-		if len(result.ToolCalls) == 0 {
-			break
-		}
-		for _, call := range result.ToolCalls {
-			args, parseErr := parseToolArguments(call.Function.Arguments)
-			var output any
-			if call.Function.Name == "finish" {
-				summary := stringArg(args, "summary")
-				if strings.TrimSpace(summary) == "" {
-					summary = lastText
-				}
-				if strings.TrimSpace(summary) == "" {
-					summary = "代码修改完成。"
-				}
-				return summary, nil
-			}
-			if parseErr != nil {
-				output = map[string]any{"ok": false, "error": "工具参数不是有效的 JSON。"}
-			} else {
-				output = session.executeTool(ctx, call.Function.Name, args)
-			}
-			messages = append(messages, deepseek.Message{
-				Role: "tool", Name: call.Function.Name, ToolCallID: call.ID, Content: toolOutputJSON(output),
-			})
-		}
-	}
-	if strings.TrimSpace(lastText) == "" {
-		lastText = "代码修改完成。"
-	}
-	return lastText, nil
+	return runSandboxAgent(ctx, session, chat, sandboxRunSpec{
+		SystemPrompt: system, Task: task, BudgetCents: budgetCents,
+		UsageReference: codeRunID, UsageKeyPrefix: "code:" + codeRunID,
+		MaxSteps: 40, Steps: steps, Cost: cost, DefaultSummary: "代码修改完成。",
+	})
 }
 
-func codeAgentTools() []deepseek.Tool {
+func sandboxAgentTools() []deepseek.Tool {
 	specs := []ToolSpec{
-		{Name: "run_command", Description: "在沙箱仓库目录运行 shell 命令", Parameters: objectSchema(map[string]any{
+		{Name: "run_command", Description: "在沙箱工作目录运行 shell 命令", Parameters: objectSchema(map[string]any{
 			"command": map[string]any{"type": "string"}, "timeoutSeconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 900, "default": 120},
 		}, []string{"command"})},
-		{Name: "list_files", Description: "列出仓库文件", Parameters: objectSchema(map[string]any{"path": map[string]any{"type": "string", "default": "."}}, nil)},
-		{Name: "search", Description: "在仓库中搜索文本", Parameters: objectSchema(map[string]any{"query": map[string]any{"type": "string"}}, []string{"query"})},
-		{Name: "read_file", Description: "读取仓库文件", Parameters: objectSchema(map[string]any{"path": map[string]any{"type": "string"}}, []string{"path"})},
-		{Name: "write_file", Description: "创建或覆盖仓库文件", Parameters: objectSchema(map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, []string{"path", "content"})},
+		{Name: "list_files", Description: "列出沙箱工作目录中的文件", Parameters: objectSchema(map[string]any{"path": map[string]any{"type": "string", "default": "."}}, nil)},
+		{Name: "search", Description: "在沙箱工作目录中搜索文本", Parameters: objectSchema(map[string]any{"query": map[string]any{"type": "string"}}, []string{"query"})},
+		{Name: "read_file", Description: "读取沙箱中的文件", Parameters: objectSchema(map[string]any{"path": map[string]any{"type": "string"}}, []string{"path"})},
+		{Name: "write_file", Description: "在沙箱中创建或覆盖文件", Parameters: objectSchema(map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, []string{"path", "content"})},
 		{Name: "edit_file", Description: "替换文件中的文本", Parameters: objectSchema(map[string]any{
 			"path": map[string]any{"type": "string"}, "old_string": map[string]any{"type": "string"}, "new_string": map[string]any{"type": "string"},
 			"replace_all": map[string]any{"type": "boolean", "default": false},
 		}, []string{"path", "old_string", "new_string"})},
-		{Name: "finish", Description: "完成代码修改并返回总结", Parameters: objectSchema(map[string]any{"summary": map[string]any{"type": "string"}}, []string{"summary"})},
+		{Name: "finish", Description: "完成任务并返回总结", Parameters: objectSchema(map[string]any{"summary": map[string]any{"type": "string"}}, []string{"summary"})},
 	}
 	tools := make([]deepseek.Tool, 0, len(specs))
 	for _, spec := range specs {
@@ -404,7 +348,7 @@ func codeAgentTools() []deepseek.Tool {
 	return tools
 }
 
-func (s codeSession) executeTool(ctx context.Context, name string, args map[string]any) any {
+func (s sandboxSession) executeTool(ctx context.Context, name string, args map[string]any) any {
 	switch name {
 	case "run_command":
 		timeout := time.Duration(intArg(args, "timeoutSeconds", 120)) * time.Second
@@ -417,6 +361,9 @@ func (s codeSession) executeTool(ctx context.Context, name string, args map[stri
 		path := stringArg(args, "path")
 		if path == "" {
 			path = "."
+		}
+		if path != "." && !safeRepoPath(path) {
+			return map[string]any{"ok": false, "error": "路径必须位于工作目录内"}
 		}
 		output, err := s.runArgs(ctx, 30*time.Second,
 			[]string{"sh", "-c", `find "$1" -maxdepth 4 -not -path '*/.git/*' | head -300`, "dotty", path})
@@ -468,38 +415,44 @@ func (s codeSession) executeTool(ctx context.Context, name string, args map[stri
 	}
 }
 
-func (s codeSession) run(ctx context.Context, timeout time.Duration, command string) (string, error) {
+func (s sandboxSession) run(ctx context.Context, timeout time.Duration, command string) (string, error) {
 	return s.runArgs(ctx, timeout, []string{"sh", "-c", command})
 }
 
-func (s codeSession) runArgs(ctx context.Context, timeout time.Duration, command []string) (string, error) {
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+func (s sandboxSession) runArgs(ctx context.Context, timeout time.Duration, command []string) (string, error) {
 	args := append([]string{"exec", s.container}, command...)
-	output, err := exec.CommandContext(runCtx, s.containerBin, args...).CombinedOutput()
-	return string(output), err
+	result, err := process.Timeout(timeout).Run(ctx, s.containerBin, args...)
+	if err != nil {
+		return "", err
+	}
+	return result.Output + result.ErrorOutput, result.EnsureSuccessful()
 }
 
-func (s codeSession) readFile(ctx context.Context, path string) (string, error) {
+func (s sandboxSession) readFile(ctx context.Context, path string) (string, error) {
 	if !safeRepoPath(path) {
-		return "", fmt.Errorf("路径必须位于仓库内")
+		return "", fmt.Errorf("路径必须位于工作目录内")
 	}
 	return s.runArgs(ctx, 30*time.Second, []string{"sh", "-c", `cat -- "$1"`, "dotty", path})
 }
 
-func (s codeSession) writeFile(ctx context.Context, path, content string) error {
+func (s sandboxSession) writeFile(ctx context.Context, path, content string) error {
 	if !safeRepoPath(path) {
-		return fmt.Errorf("路径必须位于仓库内")
+		return fmt.Errorf("路径必须位于工作目录内")
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, s.containerBin, "exec", "-i", s.container,
-		"sh", "-c", `mkdir -p "$(dirname "$1")" && cat > "$1"`, "dotty", path)
-	cmd.Stdin = strings.NewReader(content)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s", strings.TrimSpace(stderr.String()))
+	result, err := process.Timeout(30*time.Second).Input(content).Run(ctx, s.containerBin,
+		"exec", "-i", s.container, "sh", "-c", `mkdir -p "$(dirname "$1")" && cat > "$1"`, "dotty", path)
+	if err != nil {
+		return err
+	}
+	if err := result.EnsureSuccessful(); err != nil {
+		message := strings.TrimSpace(result.ErrorOutput)
+		if message == "" {
+			message = strings.TrimSpace(result.Output)
+		}
+		if message == "" {
+			message = err.Error()
+		}
+		return fmt.Errorf("%s", message)
 	}
 	return nil
 }
@@ -509,41 +462,20 @@ func safeRepoPath(path string) bool {
 	return path != "" && clean != "." && !filepath.IsAbs(clean) && clean != ".." && !strings.HasPrefix(clean, "../")
 }
 
-func sandboxImage(repo string, svc services.Services) (string, string) {
+func detectTestCommand(ctx context.Context, session sandboxSession) string {
 	exists := func(name string) bool {
-		_, err := os.Stat(filepath.Join(repo, name))
-		return err == nil
+		return safeRepoPath(name) && sessionHasFile(ctx, session, name)
 	}
 	switch {
 	case exists("package.json"):
-		return svc.SandboxNode, "Node.js"
-	case exists("pyproject.toml") || exists("requirements.txt"):
-		return svc.SandboxPython, "Python"
-	case exists("go.mod"):
-		return svc.SandboxGolang, "Go"
-	case exists("Cargo.toml"):
-		return svc.SandboxRust, "Rust"
-	case exists("Gemfile"):
-		return svc.SandboxRuby, "Ruby"
-	default:
-		return svc.SandboxNode, "通用"
-	}
-}
-
-func detectTestCommand(session codeSession) string {
-	exists := func(name string) bool {
-		return safeRepoPath(name) && sessionHasFile(session, name)
-	}
-	switch {
-	case exists("package.json"):
-		content, _ := session.readFile(context.Background(), "package.json")
+		content, _ := session.readFile(ctx, "package.json")
 		if strings.Contains(content, `"test"`) && !strings.Contains(content, "no test specified") {
 			return "npm test"
 		}
 	case exists("go.mod"):
 		return "go test ./..."
 	case exists("pyproject.toml") || exists("pytest.ini"):
-		return "pytest -q"
+		return "python3 -m pytest -q"
 	case exists("Cargo.toml"):
 		return "cargo test"
 	case exists("Gemfile"):
@@ -552,28 +484,28 @@ func detectTestCommand(session codeSession) string {
 	return ""
 }
 
-func sessionHasFile(session codeSession, name string) bool {
-	output, err := session.runArgs(context.Background(), 10*time.Second, []string{"sh", "-c", `test -f "$1"`, "dotty", name})
+func sessionHasFile(ctx context.Context, session sandboxSession, name string) bool {
+	output, err := session.runArgs(ctx, 10*time.Second, []string{"sh", "-c", `test -f "$1"`, "dotty", name})
 	return err == nil && output == ""
 }
 
-func git(dir, basicAuth string, args ...string) (string, error) {
-	return runGit(context.Background(), dir, basicAuth, args...)
-}
-
 func runGit(ctx context.Context, dir, basicAuth string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = os.Environ()
+	runner := process.Timeout(0).Dir(dir)
 	if basicAuth != "" {
-		cmd.Env = append(cmd.Env,
-			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
-			"GIT_CONFIG_VALUE_0=Authorization: Basic "+basicAuth,
+		runner = runner.Env(
+			"GIT_CONFIG_COUNT", "1",
+		).Env(
+			"GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader",
+		).Env(
+			"GIT_CONFIG_VALUE_0", "Authorization: Basic "+basicAuth,
 		)
 	}
-	output, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(output)), err
+	result, err := runner.Run(ctx, "git", args...)
+	if err != nil {
+		return "", err
+	}
+	output := strings.TrimSpace(result.Output + "\n" + result.ErrorOutput)
+	return output, result.EnsureSuccessful()
 }
 
 func appendLocalExcludes(repo string) error {
@@ -587,8 +519,8 @@ func appendLocalExcludes(repo string) error {
 	return err
 }
 
-func diffStats(repo string) (files, additions, deletions int) {
-	output, _ := git(repo, "", "diff", "--cached", "--numstat")
+func diffStats(ctx context.Context, repo string) (files, additions, deletions int) {
+	output, _ := runGit(ctx, repo, "", "diff", "--cached", "--numstat")
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 3 {
@@ -620,20 +552,11 @@ func slugify(value string) string {
 }
 
 func engineeringBudgetRemaining(ctx context.Context, workspaceID string) (float64, error) {
-	capCents, err := db.SelectOne[float64](ctx,
-		`select daily_engineering_cap_cents::float8 from workspaces where id = cast(? as uuid)`, workspaceID)
+	usage, err := DailyUsageForWorkspace(ctx, workspaceID, date.Now(ctx))
 	if err != nil {
 		return 0, err
 	}
-	now := time.Now().UTC()
-	since := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	spent, err := db.SelectOne[float64](ctx,
-		`select coalesce(sum(cost_cents), 0)::float8 from code_runs
-		 where workspace_id = cast(? as uuid) and created_at >= ?`, workspaceID, since)
-	if err != nil {
-		return 0, err
-	}
-	return min(perRunCapCents, capCents-spent), nil
+	return min(float64(perRunCapCents), float64(usage.EngineeringCapCents)-usage.EngineeringCents), nil
 }
 
 func nullablePositive(value int) any {

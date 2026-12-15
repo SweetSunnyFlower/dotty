@@ -1,8 +1,8 @@
 'use client';
 
-import { useState, useTransition } from 'react';
+import { useState } from 'react';
+import { useForm } from '@inertiajs/react';
 import { Loader2, Trash2 } from 'lucide-react';
-import { deleteDepartment, saveDepartment } from '@/app/(routes)/workspace/team-actions';
 import { useOffice } from '@/components/office/office-provider';
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -25,24 +25,23 @@ import { toast } from 'sonner';
 /** Create or edit a floor; editing also offers delete (move its bots, or delete them too). */
 export function DepartmentDialog({ departmentId }: { departmentId?: string }) {
     const { snapshot, departmentById, botsByFloor, openEditor, floors } = useOffice();
-    const { refreshOffice } = useOffice();
     const dept = departmentId ? departmentById.get(departmentId) : undefined;
     const isHead = dept?.kind === 'head';
     const departments = snapshot.departments;
 
-    const [values, setValues] = useState<DepartmentInput>(() => ({
+    const form = useForm<DepartmentInput>({
         name: dept?.name ?? '',
         color: dept ? floorTint(departments, dept.id) : FLOOR_TINTS[(departments.length + 2) % FLOOR_TINTS.length],
         description: dept?.description ?? '',
         kind: dept && dept.kind !== 'head' ? dept.kind : 'custom',
-    }));
+    });
     const [errors, setErrors] = useState<Record<string, string>>({});
     const [mode, setMode] = useState<'edit' | 'delete'>('edit');
-    const [pending, startTransition] = useTransition();
+    const pending = form.processing;
 
     const close = () => openEditor(null);
     const set = <K extends keyof DepartmentInput>(key: K, value: DepartmentInput[K]) => {
-        setValues((v) => ({ ...v, [key]: value }));
+        form.setData({ ...form.data, [key]: value } as DepartmentInput);
         setErrors((previous) => {
             const next = { ...previous };
             delete next[String(key)];
@@ -52,18 +51,28 @@ export function DepartmentDialog({ departmentId }: { departmentId?: string }) {
 
     const submit = (e: React.FormEvent) => {
         e.preventDefault();
-        const parsed = departmentSchema.safeParse(values);
+        const parsed = departmentSchema.safeParse(form.data);
         if (!parsed.success) return setErrors(fieldErrors(parsed.error));
-        startTransition(async () => {
-            const res = await saveDepartment(snapshot.workspace.id, departmentId ?? null, parsed.data);
-            if (!res.ok) {
-                toast.error(dept ? '保存楼层失败' : '添加楼层失败', { description: res.error });
-                return setErrors({ ...res.fieldErrors, form: res.error });
-            }
-            toast.success(dept ? `${parsed.data.name} 已保存` : `${parsed.data.name}楼层已添加`);
-            close();
-            void refreshOffice();
-        });
+        setErrors({});
+        form.transform(() => parsed.data);
+        const options = {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(dept ? `${parsed.data.name} 已保存` : `${parsed.data.name}楼层已添加`);
+                close();
+            },
+            onError: (serverErrors: Record<string, string | string[] | undefined>) => {
+                const next = Object.fromEntries(
+                    Object.entries(serverErrors).map(([key, value]) => [key, String(value ?? '')]),
+                );
+                const first = Object.values(next).find(Boolean);
+                if (first) toast.error(dept ? '保存楼层失败' : '添加楼层失败', { description: first });
+                setErrors(next);
+            },
+        };
+        if (departmentId) form.patch(`/workspace/${snapshot.workspace.id}/departments/${departmentId}`, options);
+        else form.post(`/workspace/${snapshot.workspace.id}/departments`, options);
     };
 
     const title = dept ? `编辑 ${dept.name}` : '添加楼层';
@@ -73,13 +82,13 @@ export function DepartmentDialog({ departmentId }: { departmentId?: string }) {
         return (
             <DeleteFloor
                 departmentId={dept.id}
+                workspaceId={snapshot.workspace.id}
                 name={dept.name}
                 botNames={(botsByFloor.get(dept.id) ?? []).map((b) => b.name)}
                 targets={floors.filter((f) => f.id !== dept.id).map((f) => ({ value: f.id, label: f.name }))}
                 onBack={() => setMode('edit')}
                 onDone={() => {
                     close();
-                    void refreshOffice();
                 }}
             />
         );
@@ -104,7 +113,7 @@ export function DepartmentDialog({ departmentId }: { departmentId?: string }) {
                                 id="dept-name"
                                 autoFocus
                                 maxLength={40}
-                                value={values.name}
+                                value={form.data.name}
                                 onChange={(e) => set('name', e.target.value)}
                                 aria-invalid={!!errors.name}
                                 placeholder="例如：市场部"
@@ -118,7 +127,7 @@ export function DepartmentDialog({ departmentId }: { departmentId?: string }) {
                             <Swatches
                                 label="玻璃颜色"
                                 colors={FLOOR_TINTS}
-                                value={values.color}
+                                value={form.data.color}
                                 onChange={(c) => set('color', c)}
                             />
                             <FieldError className={errorClass}>{errors.color}</FieldError>
@@ -131,7 +140,7 @@ export function DepartmentDialog({ departmentId }: { departmentId?: string }) {
                                 </FieldLabel>
                                 <FnSelect
                                     id="dept-kind"
-                                    value={values.kind}
+                                    value={form.data.kind}
                                     onChange={(k) => set('kind', k)}
                                     items={FLOOR_STYLES}
                                 />
@@ -149,7 +158,7 @@ export function DepartmentDialog({ departmentId }: { departmentId?: string }) {
                                 id="dept-desc"
                                 rows={3}
                                 maxLength={280}
-                                value={values.description}
+                                value={form.data.description}
                                 onChange={(e) => set('description', e.target.value)}
                                 aria-invalid={!!errors.description}
                                 placeholder="总控 Bot 分派任务时会参考这段说明。"
@@ -192,6 +201,7 @@ export function DepartmentDialog({ departmentId }: { departmentId?: string }) {
 
 function DeleteFloor({
     departmentId,
+    workspaceId,
     name,
     botNames,
     targets,
@@ -199,6 +209,7 @@ function DeleteFloor({
     onDone,
 }: {
     departmentId: string;
+    workspaceId: string;
     name: string;
     botNames: string[];
     targets: Array<{ value: string; label: string }>;
@@ -209,18 +220,27 @@ function DeleteFloor({
     const [choice, setChoice] = useState<'move' | 'delete'>(botNames.length ? 'move' : 'delete');
     const [target, setTarget] = useState(targets[0]?.value ?? '');
     const [error, setError] = useState<string | null>(null);
-    const [pending, startTransition] = useTransition();
+    const form = useForm({ moveBotsTo: null as string | null });
+    const pending = form.processing;
 
-    const confirm = () =>
-        startTransition(async () => {
-            const res = await deleteDepartment(departmentId, choice === 'move' && botNames.length ? target : null);
-            if (!res.ok) {
-                toast.error('删除楼层失败', { description: res.error });
-                return setError(res.error);
-            }
-            toast.success(`${name} 已删除`);
-            onDone();
+    const confirm = () => {
+        setError(null);
+        form.transform(() => ({ moveBotsTo: choice === 'move' && botNames.length ? target : null }));
+        form.delete(`/workspace/${workspaceId}/departments/${departmentId}`, {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(`${name} 已删除`);
+                onDone();
+            },
+            onError: (errors) => {
+                const first = Object.values(errors)[0];
+                const message = first ? String(first) : '删除楼层失败，请重试。';
+                toast.error('删除楼层失败', { description: message });
+                setError(message);
+            },
         });
+    };
 
     return (
         <TeamDialog open onOpenChange={(o) => !o && openEditor(null)} kicker="删除楼层" title={`确定删除 ${name}？`}>

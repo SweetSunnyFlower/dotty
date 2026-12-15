@@ -7,20 +7,23 @@ import (
 
 	"github.com/google/uuid"
 	"go.laravel.com/auth"
-	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/mail"
+	"go.laravel.com/model"
 )
 
 type User struct {
-	ID            string    `json:"id"`
+	ID            string    `json:"id" db:",uuid"`
 	Name          string    `json:"name"`
 	Email         string    `json:"email"`
-	EmailVerified bool      `json:"email_verified"`
-	Password      string    `json:"-"`
+	EmailVerified bool      `json:"email_verified" db:",default"`
+	Password      string    `json:"-" db:"-"`
 	RememberToken *string   `json:"-"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }
+
+func (User) TableName() string { return "user" }
 
 func (u User) AuthIdentifier() string {
 	return u.ID
@@ -45,19 +48,12 @@ func (u User) EmailForVerification() string {
 	return u.Email
 }
 
-func CurrentUser(ctx context.Context) *User {
-	return auth.User[User](ctx)
+func (u User) MailAddress() mail.Address {
+	return mail.Address{Name: u.Name, Email: u.Email}
 }
 
-type userRow struct {
-	ID            string    `db:"id"`
-	Name          string    `db:"name"`
-	Email         string    `db:"email"`
-	EmailVerified bool      `db:"email_verified"`
-	Password      string    `db:"password"`
-	RememberToken *string   `db:"remember_token"`
-	CreatedAt     time.Time `db:"created_at"`
-	UpdatedAt     time.Time `db:"updated_at"`
+func CurrentUser(ctx context.Context) *User {
+	return auth.User[User](ctx)
 }
 
 type Users struct{}
@@ -66,24 +62,19 @@ func (Users) Find(ctx context.Context, id string) (*User, error) {
 	if _, err := uuid.Parse(id); err != nil {
 		return nil, nil
 	}
-	rows, err := db.Select[userRow](ctx,
-		`select u.id::text, u.name, u.email, u.email_verified,
-		        coalesce(a.password, '') as password, null::text as remember_token,
-		        u.created_at, u.updated_at
-		 from public."user" u
-		 left join public.account a
-		   on a.user_id = u.id and a.provider_id = 'credential'
-		 where u.id = cast(? as uuid)
-		 limit 1`,
-		id,
-	)
+	user, err := model.Query[User]().Find(ctx, id)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	password, err := credentialPassword(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	return fromRow(rows[0]), nil
+	user.Password = password
+	return &user, nil
 }
 
 func (Users) FindForLogin(ctx context.Context, login string) (*User, error) {
@@ -91,46 +82,33 @@ func (Users) FindForLogin(ctx context.Context, login string) (*User, error) {
 	if login == "" {
 		return nil, nil
 	}
-	rows, err := db.Select[userRow](ctx,
-		`select u.id::text, u.name, u.email, u.email_verified,
-		        coalesce(a.password, '') as password, null::text as remember_token,
-		        u.created_at, u.updated_at
-		 from public."user" u
-		 left join public.account a
-		   on a.user_id = u.id and a.provider_id = 'credential'
-		 where lower(u.email) = ?
-		 limit 1`,
-		login,
-	)
+	user, err := model.Query[User]().WhereLike("email", login, false).First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	password, err := credentialPassword(ctx, user.ID)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	return fromRow(rows[0]), nil
+	user.Password = password
+	return &user, nil
 }
 
 func (Users) UpdatePassword(ctx context.Context, user *User, hash string) error {
-	result, err := db.Exec(ctx,
-		`update public.account set password = ?, updated_at = now()
-		 where user_id = cast(? as uuid) and provider_id = 'credential'`,
-		hash, user.ID,
-	)
-	if err != nil {
-		return err
-	}
-	updated, err := result.RowsAffected()
+	updated, err := model.Query[Account]().
+		WhereEq("user_id", user.ID).
+		WhereEq("provider_id", "credential").
+		Update(ctx, db.Values{"password": hash})
 	if err != nil {
 		return err
 	}
 	if updated == 0 {
-		_, err = db.Exec(ctx,
-			`insert into public.account (account_id, provider_id, user_id, password)
-			 values (?, 'credential', cast(? as uuid), ?)`,
-			user.ID, user.ID, hash,
-		)
-		if err != nil {
+		if err := model.Create(ctx, &Account{
+			AccountID: user.ID, ProviderID: "credential", UserID: user.ID, Password: &hash,
+		}); err != nil {
 			return err
 		}
 	}
@@ -138,31 +116,31 @@ func (Users) UpdatePassword(ctx context.Context, user *User, hash string) error 
 	return nil
 }
 
-func (Users) UpdateRememberToken(context.Context, *User, string) error {
-	return nil
+func (Users) UpdateRememberToken(ctx context.Context, user *User, token string) error {
+	var stored any
+	if token != "" {
+		stored = token
+	}
+	return model.Update(ctx, user, db.Values{"remember_token": stored})
 }
 
 func (Users) MarkEmailAsVerified(ctx context.Context, user *User) error {
-	_, err := db.Exec(ctx,
-		`update public."user" set email_verified = true, updated_at = ? where id = cast(? as uuid)`,
-		date.Now(ctx), user.ID,
-	)
-	if err != nil {
-		return err
-	}
-	user.EmailVerified = true
-	return nil
+	return model.Update(ctx, user, db.Values{"email_verified": true})
 }
 
-func fromRow(row userRow) *User {
-	return &User{
-		ID:            row.ID,
-		Name:          row.Name,
-		Email:         row.Email,
-		EmailVerified: row.EmailVerified,
-		Password:      row.Password,
-		RememberToken: row.RememberToken,
-		CreatedAt:     row.CreatedAt,
-		UpdatedAt:     row.UpdatedAt,
+func credentialPassword(ctx context.Context, userID string) (string, error) {
+	account, err := model.Query[Account]().
+		WhereEq("user_id", userID).
+		WhereEq("provider_id", "credential").
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
 	}
+	if account.Password == nil {
+		return "", nil
+	}
+	return *account.Password, nil
 }

@@ -2,8 +2,6 @@ package actions
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -12,9 +10,10 @@ import (
 	"github.com/robfig/cron/v3"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+	"go.laravel.com/queue"
 
-	"app/services"
-	"app/support/queue"
+	"app/models"
 )
 
 type TaskRef struct {
@@ -23,27 +22,17 @@ type TaskRef struct {
 	AssigneeBotID string
 }
 
-func EnqueueBotRun(ctx context.Context, task TaskRef, attempt string) (string, error) {
+func EnqueueBotRun(ctx context.Context, task TaskRef) (string, error) {
 	if _, err := uuid.Parse(task.ID); err != nil {
 		return "", fmt.Errorf("任务 ID 无效")
 	}
-	key := "task-" + task.ID
-	if attempt != "" {
-		key += "-" + attempt
-	}
-	return services.From(ctx).Queue.Enqueue(ctx, "bot-run", map[string]any{
-		"taskId": task.ID,
-	}, queue.Options{
-		IdempotencyKey: key,
-		GroupID:        task.AssigneeBotID,
-	})
+	jobID, err := queue.Dispatch(ctx, RunBotTask{TaskID: task.ID})
+	return string(jobID), err
 }
 
-func EnqueueEngineeringRun(ctx context.Context, payload map[string]any, key string) (string, error) {
-	return services.From(ctx).Queue.Enqueue(ctx, "engineering-run", payload, queue.Options{
-		IdempotencyKey: key,
-		GroupID:        fmt.Sprint(payload["botId"]),
-	})
+func EnqueueBotResume(ctx context.Context, task TaskRef, itemID string) (string, error) {
+	jobID, err := queue.Dispatch(ctx, RunBotTask{TaskID: task.ID, ResumeItemID: itemID})
+	return string(jobID), err
 }
 
 type RoutineRef struct {
@@ -63,38 +52,27 @@ type RoutineRunResult struct {
 	Reason  string
 }
 
-func StartRoutineRun(ctx context.Context, routine RoutineRef, now time.Time, attemptSuffix string) (RoutineRunResult, error) {
-	open, err := db.Select[int](ctx,
-		`select 1 from tasks
-		 where routine_id = cast(? as uuid)
-		   and status in ('backlog', 'doing', 'waiting_on_me')
-		 limit 1`,
-		routine.ID,
-	)
+func StartRoutineRun(ctx context.Context, routine RoutineRef, now time.Time) (RoutineRunResult, error) {
+	open, err := model.Query[models.Task]().
+		WhereEq("routine_id", routine.ID).
+		WhereIn("status", []string{"backlog", "doing", "waiting_on_me"}).
+		Exists(ctx)
 	if err != nil {
 		return RoutineRunResult{}, err
 	}
-	if len(open) > 0 {
+	if open {
 		return RoutineRunResult{Reason: "上一次运行仍在进行"}, nil
 	}
 
-	capRows, err := db.Select[int](ctx,
-		`select daily_task_cap from workspaces where id = cast(? as uuid)`,
-		routine.WorkspaceID,
-	)
+	usage, err := DailyUsageForWorkspace(ctx, routine.WorkspaceID, now)
 	if err != nil {
 		return RoutineRunResult{}, err
 	}
-	dailyCap := 50
-	if len(capRows) > 0 {
-		dailyCap = capRows[0]
-	}
-	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	count, err := db.SelectOne[int](ctx,
-		`select count(*)::int from tasks
-		 where workspace_id = cast(? as uuid) and created_at >= ?`,
-		routine.WorkspaceID, startOfDay,
-	)
+	dailyCap := usage.DailyTaskCap
+	count, err := model.Query[models.Task]().
+		WhereEq("workspace_id", routine.WorkspaceID).
+		WhereGe("created_at", usage.Since).
+		Count(ctx)
 	if err != nil {
 		return RoutineRunResult{}, err
 	}
@@ -103,30 +81,25 @@ func StartRoutineRun(ctx context.Context, routine RoutineRef, now time.Time, att
 	}
 
 	title := truncateRunes(routine.Name+" · "+routineRunLabel(routine, now), 200)
-	taskID, err := db.SelectOne[string](ctx,
-		`insert into tasks (
-		   workspace_id, title, body, status, assignee_bot_id, source, routine_id
-		 ) values (
-		   cast(? as uuid), ?, ?, 'backlog', cast(? as uuid), 'routine', cast(? as uuid)
-		 ) returning id::text`,
-		routine.WorkspaceID, title, routine.Prompt, routine.BotID, routine.ID,
-	)
-	if err != nil {
+	botID := routine.BotID
+	routineID := routine.ID
+	task := models.Task{
+		WorkspaceID: routine.WorkspaceID, Title: title, Body: routine.Prompt, Status: "backlog",
+		AssigneeBotID: &botID, Source: "routine", RoutineID: &routineID,
+	}
+	if err := model.Create(ctx, &task); err != nil {
 		return RoutineRunResult{}, err
 	}
+	BroadcastWorkspaceChange(ctx, routine.WorkspaceID, "tasks", "created", &botID, &task.ID)
 
-	attempt := fmt.Sprintf("routine-%s-%d", routine.ID, now.UnixNano())
-	if attemptSuffix != "" {
-		attempt = attemptSuffix
-	}
 	jobID, err := EnqueueBotRun(ctx, TaskRef{
-		ID:            taskID,
+		ID:            task.ID,
 		WorkspaceID:   routine.WorkspaceID,
 		AssigneeBotID: routine.BotID,
-	}, attempt)
+	})
 	return RoutineRunResult{
 		OK:      true,
-		TaskID:  taskID,
+		TaskID:  task.ID,
 		Started: err == nil && jobID != "",
 	}, nil
 }
@@ -170,73 +143,66 @@ func NextRoutineTime(expression, timeZone string, after time.Time) (*time.Time, 
 }
 
 func RetryTask(ctx context.Context, taskID string) (bool, error) {
-	rows, err := db.Select[struct {
-		ID            string  `db:"id"`
-		WorkspaceID   string  `db:"workspace_id"`
-		Status        string  `db:"status"`
-		AssigneeBotID *string `db:"assignee_bot_id"`
-	}](ctx,
-		`select id::text, workspace_id::text, status::text, assignee_bot_id::text
-		 from tasks where id = cast(? as uuid)`,
-		taskID,
-	)
+	if _, err := uuid.Parse(taskID); err != nil {
+		return false, &db.NotFoundError{Table: "tasks"}
+	}
+	task, err := model.Find[models.Task](ctx, taskID)
 	if err != nil {
 		return false, err
 	}
-	if len(rows) == 0 {
-		return false, fmt.Errorf("任务不存在，或者你没有访问权限。")
+	if _, err := AuthorizeWorkspace(ctx, task.WorkspaceID); err != nil {
+		return false, err
 	}
-	task := rows[0]
-	if task.Status != "failed" && task.Status != "backlog" && task.Status != "doing" {
-		return false, fmt.Errorf("只有失败、等待中或卡住的任务可以重新启动。")
+	if task.Status != "failed" && task.Status != "backlog" && task.Status != "doing" && task.Status != "done" {
+		return false, fmt.Errorf("只有失败、已完成、等待中或卡住的任务可以重新启动。")
 	}
 	if task.AssigneeBotID == nil {
 		return false, fmt.Errorf("请先为任务指定一个 Bot。")
 	}
 
-	active, err := db.Select[struct {
-		ID    string  `db:"id"`
-		JobID *string `db:"job_id"`
-	}](ctx,
-		`select id::text, job_id from runs
-		 where task_id = cast(? as uuid) and status in ('queued', 'running', 'waiting')`,
-		task.ID,
-	)
+	active, err := model.Query[models.Run]().
+		WhereEq("task_id", task.ID).
+		WhereIn("status", []string{"queued", "running", "waiting"}).
+		Get(ctx)
 	if err != nil {
 		return false, err
 	}
 	for _, run := range active {
 		if run.JobID != nil {
-			jobs, err := db.Select[string](ctx,
-				`select id::text from pgboss.job
-				 where id = cast(? as uuid) and state = 'active'`,
-				*run.JobID,
-			)
-			if err == nil && len(jobs) > 0 {
+			jobs, err := db.Table("jobs").
+				WhereRaw("payload::jsonb->>'id' = ?", *run.JobID).
+				WhereNotNull("reserved_at").
+				WhereRaw("reserved_at > now() - interval '60 seconds'").
+				Count(ctx)
+			if err == nil && jobs > 0 {
 				return false, fmt.Errorf("这个任务仍在处理中，请稍等。")
 			}
 		}
-		_, _ = db.Exec(ctx,
-			`update runs set status = 'failed', ended_at = now(),
-			 error = 'Worker 意外停止，任务可以重试。'
-			 where id = cast(? as uuid) and status in ('queued', 'running', 'waiting')`,
-			run.ID,
-		)
+		_, _ = model.Query[models.Run]().
+			WhereEq("id", run.ID).
+			WhereIn("status", []string{"queued", "running", "waiting"}).
+			Update(ctx, db.Values{"status": "failed", "ended_at": date.Now(ctx), "error": "Worker 意外停止，任务可以重试。"})
 	}
-	if _, err := db.Exec(ctx,
-		`update tasks set status = 'backlog', result = null where id = cast(? as uuid)`,
-		task.ID,
-	); err != nil {
+	queued, err := db.Table("jobs").
+		WhereRaw("payload::jsonb->>'job' = 'agents.run'").
+		WhereRaw("payload::jsonb->'data'->>'taskId' = ?", task.ID).
+		Count(ctx)
+	if err != nil {
 		return false, err
 	}
+	if queued > 0 {
+		return false, fmt.Errorf("任务已经在队列中，请稍候。")
+	}
+	if err := model.Update(ctx, &task, db.Values{"status": "backlog", "result": nil}); err != nil {
+		return false, err
+	}
+	BroadcastWorkspaceChange(ctx, task.WorkspaceID, "tasks", "updated", task.AssigneeBotID, &task.ID)
 
-	digest := sha1.Sum([]byte(fmt.Sprintf("%s:%d", task.ID, date.Now(ctx).UnixNano())))
-	attempt := "retry-" + hex.EncodeToString(digest[:])[:12]
 	jobID, err := EnqueueBotRun(ctx, TaskRef{
 		ID:            task.ID,
 		WorkspaceID:   task.WorkspaceID,
 		AssigneeBotID: *task.AssigneeBotID,
-	}, attempt)
+	})
 	if err != nil {
 		return false, err
 	}

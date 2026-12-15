@@ -1,15 +1,9 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect } from 'react';
+import { router, usePage } from '@inertiajs/react';
 import { ArrowUpRight, CornerLeftUp, MessageSquare, X } from 'lucide-react';
 import { Streamdown } from 'streamdown';
-import {
-    loadTaskThread,
-    type TaskDetail,
-    type ThreadItem,
-    type TaskThreadResult,
-} from '@/app/(routes)/workspace/task-actions';
 import { BotAvatar } from '@/components/office/bot-avatar';
 import { sourceLabel } from '@/lib/office/status';
 import { useOffice } from '@/components/office/office-provider';
@@ -17,6 +11,7 @@ import { Marker, MarkerContent, MarkerIcon } from '@/components/ui/marker';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/utils';
 import type { Bot } from '@/lib/office/types';
+import type { TaskDetail, TaskThreadItem as ThreadItem, TaskThreadResult } from '@/lib/office/types';
 import { RetryButton } from './board-view';
 import { useBoardUrl } from './use-board-url';
 import { LoadingLabel, Skeleton, SkeletonLines } from '@/components/ui/skeleton';
@@ -43,27 +38,18 @@ export function TaskPanel({
     onClose: () => void;
     onSelectTask: (id: string) => void;
 }) {
-    const { snapshot, botById, selectBot } = useOffice();
+    const { botById, selectBot } = useOffice();
     const { closeBoard } = useBoardUrl();
-    const queryClient = useQueryClient();
-    // Cached per task (TanStack Query): switching between tasks or reopening one is instant.
-    const { data } = useQuery<TaskThreadResult>({
-        queryKey: ['task-thread', taskId],
-        queryFn: () => loadTaskThread(taskId),
-        staleTime: 5 * 60_000,
-    });
+    const loaded = usePage<{ taskDetail?: TaskThreadResult }>().props.taskDetail;
 
-    // Live updates (new reports, status changes) mark cached threads stale; the open one refreshes
-    // in the background while the cached version stays on screen.
-    const firstRender = useRef(true);
     useEffect(() => {
-        if (firstRender.current) {
-            firstRender.current = false;
-            return;
-        }
-        void queryClient.invalidateQueries({ queryKey: ['task-thread'] });
-    }, [snapshot.tasks, snapshot.activity, queryClient]);
+        const query = new URLSearchParams(window.location.search);
+        query.set('board', '1');
+        query.set('task', taskId);
+        router.reload({ data: Object.fromEntries(query), only: ['taskDetail'], replace: true });
+    }, [taskId]);
 
+    const data = loaded && (loaded.ok ? loaded.task.id === taskId : true) ? loaded : undefined;
     const loading = !data;
 
     return (
@@ -179,7 +165,7 @@ export function TaskPanel({
                                     closeBoard(); // the bot drawer lives in the office, under this dialog
                                     selectBot(data.task.assigneeBotId!, 'chat');
                                 }}
-                                className="fn-pill w-fit"
+                                className="fn-pill w-fit max-w-full text-left whitespace-normal"
                                 title="在办公室中打开这个 Bot 的聊天"
                             >
                                 <MessageSquare className="size-3.5" /> 与 {botById.get(data.task.assigneeBotId)!.name}{' '}

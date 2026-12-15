@@ -5,9 +5,11 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"path"
 	"sort"
 
 	"go.laravel.com/db"
+	"go.laravel.com/schema"
 )
 
 //go:embed sql/*.sql
@@ -20,7 +22,16 @@ func createDottySchema(ctx context.Context) error {
 	}
 	sort.Strings(names)
 
+	applied, err := appliedDottyMigrations(ctx)
+	if err != nil {
+		return err
+	}
+
 	for _, name := range names {
+		if applied[path.Base(name)] {
+			continue
+		}
+
 		statement, err := dottySchema.ReadFile(name)
 		if err != nil {
 			return err
@@ -33,4 +44,23 @@ func createDottySchema(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func appliedDottyMigrations(ctx context.Context) (map[string]bool, error) {
+	applied := make(map[string]bool)
+
+	hasTable, err := schema.HasTable(ctx, "_dotty_migrations")
+	if err != nil || !hasTable {
+		return applied, err
+	}
+
+	names, err := db.Select[string](ctx, "select filename from _dotty_migrations")
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		applied[name] = true
+	}
+
+	return applied, nil
 }

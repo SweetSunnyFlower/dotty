@@ -6,13 +6,17 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+	"go.laravel.com/validation"
+	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
+	"app/actions"
+	"app/models"
 	"app/support/api"
 	"app/support/backendauth"
 )
@@ -20,15 +24,6 @@ import (
 var (
 	hexColor = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 	appKey   = regexp.MustCompile(`^(\*|[a-z0-9_-]{1,64})$`)
-	shapes   = map[string]bool{
-		"sphere":   true,
-		"cube":     true,
-		"capsule":  true,
-		"cylinder": true,
-		"cone":     true,
-		"diamond":  true,
-	}
-	roles = map[string]bool{"head": true, "lead": true, "worker": true}
 )
 
 type Input struct {
@@ -43,6 +38,20 @@ type Input struct {
 	Model        string   `json:"model"`
 }
 
+func (f *Input) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Name, rule.Required, rule.Max(60)).Label("Bot 名称"),
+		rule.Field(&f.DepartmentID, rule.Required, rule.UUID).Label("楼层"),
+		rule.Field(&f.Role, rule.Required, rule.In("head", "lead", "worker")).Label("角色"),
+		rule.Field(&f.Shape, rule.Required, rule.In("sphere", "cube", "capsule", "cylinder", "cone", "diamond")).Label("头像样式"),
+		rule.Field(&f.Color, rule.Required, rule.Regex(hexColor.String())).Label("头像颜色"),
+		rule.Field(&f.Instructions, rule.Max(4000)).Label("职责说明"),
+		rule.Field(&f.Tools, rule.Max(40), rule.Each(rule.Regex(`^[a-z0-9_.-]{1,64}$`))).Label("工具"),
+		rule.Field(&f.Apps, rule.Max(50), rule.Each(rule.Regex(appKey.String()))).Label("应用"),
+		rule.Field(&f.Model, rule.Required, rule.In("deepseek-chat", "deepseek-reasoner")).Label("模型"),
+	)
+}
+
 func Store(r *web.Request) *web.Response {
 	return save(r, "")
 }
@@ -52,19 +61,33 @@ func Update(r *web.Request) *web.Response {
 }
 
 func save(r *web.Request, botID string) *web.Response {
-	var input Input
-	if err := r.BindInto(&input); err != nil {
+	input, err := r.Validate[Input]()
+	if err != nil {
 		return web.Fail(err)
 	}
+	input.Name = strings.TrimSpace(input.Name)
+	input.Instructions = strings.TrimSpace(input.Instructions)
 	if message := validate(&input); message != "" {
-		return api.Error(http.StatusUnprocessableEntity, message)
+		return api.RequestError(r, http.StatusUnprocessableEntity, message, "name")
 	}
 	workspaceID := r.PathValue("workspace")
 	if !validUUID(workspaceID) || (botID != "" && !validUUID(botID)) {
-		return api.Error(http.StatusNotFound, "Bot 或工作空间不存在。")
+		return api.RequestError(r, http.StatusNotFound, "Bot 或工作空间不存在。", "")
 	}
-	if !ownsWorkspace(r, workspaceID) {
-		return api.Error(http.StatusNotFound, "Bot 或工作空间不存在。")
+	if _, err := actions.AuthorizeWorkspace(r, workspaceID); err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "Bot 或工作空间不存在。", "")
+		}
+		return web.Fail(err)
+	}
+	if botID != "" {
+		bot, err := model.Find[models.Bot](r, botID)
+		if err != nil || bot.WorkspaceID != workspaceID {
+			if err != nil && !db.IsNotFound(err) {
+				return web.Fail(err)
+			}
+			return api.RequestError(r, http.StatusNotFound, "Bot 或工作空间不存在。", "")
+		}
 	}
 
 	var botArg any
@@ -83,7 +106,7 @@ func save(r *web.Request, botID string) *web.Response {
 	}
 
 	var id string
-	err := db.Transaction(r, func(ctx context.Context) error {
+	err = db.Transaction(r, func(ctx context.Context) error {
 		if _, err := db.Exec(ctx, `select set_config('app.user_id', ?, true)`, backendauth.UserID(ctx)); err != nil {
 			return err
 		}
@@ -118,82 +141,53 @@ func save(r *web.Request, botID string) *web.Response {
 		return nil
 	})
 	if err != nil {
-		return fail(err)
+		return fail(r, err)
 	}
-	return web.JSON(map[string]any{"ok": true, "id": id})
+	operation := "created"
+	if botID != "" {
+		operation = "updated"
+	}
+	actions.BroadcastWorkspaceChange(r, workspaceID, "bots", operation, &id, nil)
+	return api.RequestSuccess(r, map[string]any{"ok": true, "id": id}, "", "")
 }
 
 func Destroy(r *web.Request) *web.Response {
 	workspaceID := r.PathValue("workspace")
 	botID := r.PathValue("bot")
 	if !validUUID(workspaceID) || !validUUID(botID) {
-		return api.Error(http.StatusNotFound, "Bot 不存在。")
+		return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
 	}
-	result, err := db.Exec(r,
-		`delete from bots b
-		 where b.id = cast(? as uuid)
-		   and b.workspace_id = cast(? as uuid)
-		   and b.role <> 'head'
-		   and exists (
-		     select 1 from workspaces w
-		     where w.id = b.workspace_id and w.owner_id = cast(? as uuid)
-		   )`,
-		botID, workspaceID, backendauth.UserID(r),
-	)
-	if err != nil {
-		return fail(err)
-	}
-	deleted, err := result.RowsAffected()
-	if err != nil {
+	if _, err := actions.AuthorizeWorkspace(r, workspaceID); err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
+		}
 		return web.Fail(err)
 	}
-	if deleted == 0 {
-		return api.Error(http.StatusUnprocessableEntity, "总裁 Bot 不能删除。")
+	bot, err := model.Find[models.Bot](r, botID)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
+		}
+		return web.Fail(err)
 	}
-	return api.OK()
+	if bot.WorkspaceID != workspaceID {
+		return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
+	}
+	if bot.Role == "head" {
+		return api.RequestError(r, http.StatusUnprocessableEntity, "总裁 Bot 不能删除。", "")
+	}
+	if err := model.Delete(r, &bot); err != nil {
+		return fail(r, err)
+	}
+	actions.BroadcastWorkspaceChange(r, workspaceID, "bots", "deleted", &botID, nil)
+	return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
 }
 
 func validate(input *Input) string {
-	input.Name = strings.TrimSpace(input.Name)
-	input.Instructions = strings.TrimSpace(input.Instructions)
-	if input.Name == "" || utf8.RuneCountInString(input.Name) > 60 {
+	if strings.TrimSpace(input.Name) == "" {
 		return "请填写 Bot 名称，最多 60 个字符"
 	}
-	if !validUUID(input.DepartmentID) {
-		return "请选择楼层"
-	}
-	if !roles[input.Role] {
-		return "Bot 角色无效"
-	}
-	if !shapes[input.Shape] || !hexColor.MatchString(input.Color) {
-		return "请选择头像样式和颜色"
-	}
-	if utf8.RuneCountInString(input.Instructions) > 4000 {
-		return "职责说明不能超过 4,000 个字符"
-	}
-	if len(input.Tools) > 40 {
-		return "工具数量不能超过 40 个"
-	}
-	if len(input.Apps) > 50 {
-		return "应用数量不能超过 50 个"
-	}
-	for _, key := range input.Apps {
-		if !appKey.MatchString(key) {
-			return "未知应用"
-		}
-	}
-	if input.Model != "deepseek-chat" && input.Model != "deepseek-reasoner" {
-		return "请选择有效的模型"
-	}
 	return ""
-}
-
-func ownsWorkspace(r *web.Request, workspaceID string) bool {
-	rows, err := db.Select[int](r,
-		`select 1 from workspaces where id = cast(? as uuid) and owner_id = cast(? as uuid)`,
-		workspaceID, backendauth.UserID(r),
-	)
-	return err == nil && len(rows) > 0
 }
 
 func validUUID(value string) bool {
@@ -201,7 +195,7 @@ func validUUID(value string) bool {
 	return err == nil
 }
 
-func fail(err error) *web.Response {
+func fail(r *web.Request, err error) *web.Response {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		message := pgErr.Message
@@ -217,7 +211,7 @@ func fail(err error) *web.Response {
 		case strings.Contains(message, "Bot not found"):
 			message = "这个 Bot 已不存在。"
 		}
-		return api.Error(http.StatusUnprocessableEntity, message)
+		return api.RequestError(r, http.StatusUnprocessableEntity, message, "")
 	}
 	return web.Fail(err)
 }

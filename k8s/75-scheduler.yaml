@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: dotty-scheduler
+    namespace: dotty
+spec:
+    replicas: 1
+    selector:
+        matchLabels:
+            app: dotty-scheduler
+    template:
+        metadata:
+            labels:
+                app: dotty-scheduler
+        spec:
+            containers:
+                - name: scheduler
+                  image: dotty-app:dev
+                  imagePullPolicy: IfNotPresent
+                  command: ['./app', 'schedule:work']
+                  envFrom:
+                      - configMapRef:
+                            name: dotty-config
+                      - secretRef:
+                            name: dotty-secrets
+                  env:
+                      - name: POSTGRES_PASSWORD
+                        valueFrom:
+                            secretKeyRef:
+                                name: dotty-db
+                                key: POSTGRES_PASSWORD
+                      - name: DATABASE_URL
+                        value: 'postgresql://dotty:$(POSTGRES_PASSWORD)@dotty-postgres:5432/dotty'
+                  resources:
+                      requests:
+                          cpu: 50m
+                          memory: 64Mi
+                      limits:
+                          cpu: 250m
+                          memory: 256Mi

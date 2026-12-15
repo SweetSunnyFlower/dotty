@@ -12,8 +12,10 @@ import (
 	"github.com/google/uuid"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 	"go.laravel.com/web"
 
+	"app/models"
 	"app/support/api"
 	"app/support/backendauth"
 )
@@ -242,18 +244,22 @@ type codeRunRow struct {
 }
 
 func Index(r *web.Request) *web.Response {
-	userID := backendauth.UserID(r)
-	rows, err := db.Select[workspaceRow](r,
-		`select id::text, name, icon, created_at
-		 from workspaces
-		 where owner_id = cast(? as uuid)
-		 order by created_at asc`,
-		userID,
-	)
+	workspaces, err := ListWorkspaces(r, backendauth.UserID(r))
 	if err != nil {
 		return web.Fail(err)
 	}
-	handle := ownerHandle(r, userID)
+	return web.JSON(workspaces)
+}
+
+func ListWorkspaces(ctx context.Context, userID string) ([]Workspace, error) {
+	rows, err := model.Query[models.Workspace]().
+		WhereEq("owner_id", userID).
+		Oldest("created_at").
+		Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	handle := ownerHandle(ctx, userID)
 	workspaces := make([]Workspace, 0, len(rows))
 	for _, row := range rows {
 		workspaces = append(workspaces, Workspace{
@@ -263,129 +269,106 @@ func Index(r *web.Request) *web.Response {
 			OwnerHandle: handle,
 		})
 	}
-	return web.JSON(workspaces)
+	return workspaces, nil
 }
 
 func Show(r *web.Request) *web.Response {
 	userID := backendauth.UserID(r)
-	workspaceID := r.PathValue("workspace")
 	if userID == "" {
 		return api.Error(http.StatusUnauthorized, "请先登录。")
 	}
-	if _, err := uuid.Parse(workspaceID); err != nil {
-		return api.Error(http.StatusNotFound, "未找到办公室")
-	}
-
-	workspaces, err := db.Select[workspaceRow](r,
-		`select id::text, name, icon, created_at
-		 from workspaces
-		 where owner_id = cast(? as uuid)
-		 order by created_at asc`,
-		userID,
-	)
+	snapshot, found, err := SnapshotFor(r, userID, r.PathValue("workspace"))
 	if err != nil {
 		return web.Fail(err)
 	}
+	if !found {
+		return api.Error(http.StatusNotFound, "未找到办公室")
+	}
+	return web.JSON(snapshot)
+}
 
-	var current *workspaceRow
-	for i := range workspaces {
-		if workspaces[i].ID == workspaceID {
-			current = &workspaces[i]
+func SnapshotFor(ctx context.Context, userID, workspaceID string) (*Snapshot, bool, error) {
+	if _, err := uuid.Parse(workspaceID); err != nil {
+		return nil, false, nil
+	}
+
+	workspaceViews, err := ListWorkspaces(ctx, userID)
+	if err != nil {
+		return nil, false, err
+	}
+
+	currentIndex := -1
+	for i := range workspaceViews {
+		if workspaceViews[i].ID == workspaceID {
+			currentIndex = i
 			break
 		}
 	}
-	if current == nil {
-		return api.Error(http.StatusNotFound, "未找到办公室")
+	if currentIndex < 0 {
+		return nil, false, nil
 	}
 
-	handle := ownerHandle(r, userID)
-	workspaceViews := make([]Workspace, 0, len(workspaces))
-	for _, workspace := range workspaces {
-		workspaceViews = append(workspaceViews, Workspace{
-			ID:          workspace.ID,
-			Name:        workspace.Name,
-			Icon:        workspace.Icon,
-			OwnerHandle: handle,
-		})
-	}
-
-	departments, err := loadDepartments(r, workspaceID)
+	departments, err := loadDepartments(ctx, workspaceID)
 	if err != nil {
-		return web.Fail(err)
+		return nil, false, err
 	}
-	bots, err := loadBots(r, workspaceID)
+	bots, err := loadBots(ctx, workspaceID)
 	if err != nil {
-		return web.Fail(err)
+		return nil, false, err
 	}
-	inboxRows, err := db.Select[inboxRow](r,
-		`select id::text, bot_id::text, task_id::text, kind::text, action::text, title, preview, created_at
-		 from inbox_items
-		 where workspace_id = cast(? as uuid) and status = 'pending'
-		 order by created_at desc`,
-		workspaceID,
-	)
+	inboxRows, err := model.Query[models.InboxItem]().
+		WhereEq("workspace_id", workspaceID).
+		WhereEq("status", "pending").
+		Latest("created_at").
+		Get(ctx)
 	if err != nil {
-		return web.Fail(err)
+		return nil, false, err
 	}
-	taskRows, err := db.Select[taskRow](r,
-		`select id::text, title, status::text, assignee_bot_id::text, created_by_bot_id::text,
-		        source::text, updated_at, result, routine_id::text
-		 from tasks
-		 where workspace_id = cast(? as uuid)
-		   and status in ('backlog', 'doing', 'waiting_on_me', 'done', 'failed')
-		 order by position asc, updated_at desc
-		 limit 200`,
-		workspaceID,
-	)
+	taskRows, err := model.Query[models.Task]().
+		WhereEq("workspace_id", workspaceID).
+		WhereIn("status", []string{"backlog", "doing", "waiting_on_me", "done", "failed"}).
+		OrderBy("position").
+		Latest("updated_at").
+		Limit(200).
+		Get(ctx)
 	if err != nil {
-		return web.Fail(err)
+		return nil, false, err
 	}
-	routineRows, err := db.Select[routineRow](r,
-		`select id::text, bot_id::text, name, cron, timezone, prompt, enabled, next_run_at, created_at
-		 from routines
-		 where workspace_id = cast(? as uuid)
-		 order by created_at asc`,
-		workspaceID,
-	)
+	routineRows, err := model.Query[models.Routine]().
+		WhereEq("workspace_id", workspaceID).
+		Oldest("created_at").
+		Get(ctx)
 	if err != nil {
-		return web.Fail(err)
+		return nil, false, err
 	}
-	activityRows, err := db.Select[activityRow](r,
-		`select id::text, bot_id::text, task_id::text, type, summary, created_at
-		 from activity
-		 where workspace_id = cast(? as uuid)
-		 order by created_at desc
-		 limit 40`,
-		workspaceID,
-	)
+	activityRows, err := model.Query[models.Activity]().
+		WhereEq("workspace_id", workspaceID).
+		Latest("created_at").
+		Limit(40).
+		Get(ctx)
 	if err != nil {
-		return web.Fail(err)
+		return nil, false, err
 	}
-	codeRows, err := db.Select[codeRunRow](r,
-		`select task_id::text, repo, status::text, pr_number, pr_url, tests, pr_state
-		 from code_runs
-		 where workspace_id = cast(? as uuid) and task_id is not null
-		 order by created_at desc
-		 limit 200`,
-		workspaceID,
-	)
+	codeRows, err := model.Query[models.CodeRun]().
+		WhereEq("workspace_id", workspaceID).
+		WhereNotNull("task_id").
+		Latest("created_at").
+		Limit(200).
+		Get(ctx)
 	if err != nil {
-		return web.Fail(err)
+		return nil, false, err
 	}
 
 	timeZone := "UTC"
-	timezones, err := db.Select[string](r,
-		`select timezone from profiles where user_id = cast(? as uuid)`,
-		userID,
-	)
+	timezones, err := db.Table("profiles").WhereEq("user_id", userID).Pluck[string](ctx, "timezone")
 	if err != nil {
-		return web.Fail(err)
+		return nil, false, err
 	}
 	if len(timezones) > 0 && timezones[0] != "" {
 		timeZone = timezones[0]
 	}
 
-	now := date.Now(r)
+	now := date.Now(ctx)
 	codeByTask := map[string]TaskCode{}
 	for _, code := range codeRows {
 		if code.TaskID == nil {
@@ -469,7 +452,7 @@ func Show(r *web.Request) *web.Response {
 		if row.Enabled && row.NextRunAt != nil {
 			view.NextRunIn = until(*row.NextRunAt, now) + "后"
 		}
-		var latest *taskRow
+		var latest *models.Task
 		for i := range taskRows {
 			task := &taskRows[i]
 			if task.RoutineID == nil || *task.RoutineID != row.ID {
@@ -528,8 +511,8 @@ func Show(r *web.Request) *web.Response {
 		}
 	}
 
-	return web.JSON(Snapshot{
-		Workspace:   workspaceViews[indexOfWorkspace(workspaces, workspaceID)],
+	return &Snapshot{
+		Workspace:   workspaceViews[currentIndex],
 		Workspaces:  workspaceViews,
 		Departments: departments,
 		Bots:        bots,
@@ -539,18 +522,15 @@ func Show(r *web.Request) *web.Response {
 		Activity:    activity,
 		Tasks:       tasks,
 		TimeZone:    timeZone,
-	})
+	}, true, nil
 }
 
 func ownerHandle(ctx context.Context, userID string) string {
-	emails, err := db.Select[string](ctx,
-		`select email from "user" where id = cast(? as uuid)`,
-		userID,
-	)
-	if err != nil || len(emails) == 0 || emails[0] == "" {
+	user, err := (models.Users{}).Find(ctx, userID)
+	if err != nil || user == nil || user.Email == "" {
 		return "@you"
 	}
-	prefix, _, _ := strings.Cut(emails[0], "@")
+	prefix, _, _ := strings.Cut(user.Email, "@")
 	if prefix == "" {
 		return "@you"
 	}
@@ -558,12 +538,10 @@ func ownerHandle(ctx context.Context, userID string) string {
 }
 
 func loadDepartments(ctx context.Context, workspaceID string) ([]Department, error) {
-	rows, err := db.Select[departmentRow](ctx,
-		`select id::text, name, kind::text, floor_index, color, description
-		 from departments
-		 where workspace_id = cast(? as uuid)`,
-		workspaceID,
-	)
+	rows, err := model.Query[models.Department]().
+		WhereEq("workspace_id", workspaceID).
+		OrderBy("floor_index").
+		Get(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -582,15 +560,10 @@ func loadDepartments(ctx context.Context, workspaceID string) ([]Department, err
 }
 
 func loadBots(ctx context.Context, workspaceID string) ([]Bot, error) {
-	rows, err := db.Select[botRow](ctx,
-		`select id::text, department_id::text, role::text, name, instructions,
-		        tool_keys, app_keys, avatar, model, status::text, status_detail,
-		        last_active_at, created_at
-		 from bots
-		 where workspace_id = cast(? as uuid)
-		 order by created_at asc`,
-		workspaceID,
-	)
+	rows, err := model.Query[models.Bot]().
+		WhereEq("workspace_id", workspaceID).
+		Oldest("created_at").
+		Get(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -608,6 +581,7 @@ func loadBots(ctx context.Context, workspaceID string) ([]Bot, error) {
 		if hexColor.MatchString(row.Avatar.V.Color) {
 			avatar.Color = row.Avatar.V.Color
 		}
+		modelName := row.Model
 		bots = append(bots, Bot{
 			ID:           row.ID,
 			DepartmentID: row.DepartmentID,
@@ -620,7 +594,7 @@ func loadBots(ctx context.Context, workspaceID string) ([]Bot, error) {
 			Tools:        nonNilStrings(row.ToolKeys),
 			Apps:         nonNilStrings(row.AppKeys),
 			Instructions: row.Instructions,
-			Model:        row.Model,
+			Model:        &modelName,
 		})
 	}
 	return bots, nil
@@ -730,13 +704,4 @@ func twoDigits(value int) string {
 		return "0" + strconv.Itoa(value)
 	}
 	return strconv.Itoa(value)
-}
-
-func indexOfWorkspace(rows []workspaceRow, id string) int {
-	for i := range rows {
-		if rows[i].ID == id {
-			return i
-		}
-	}
-	return 0
 }

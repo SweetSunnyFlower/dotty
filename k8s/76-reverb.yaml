@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: Service
+metadata:
+    name: dotty-reverb
+    namespace: dotty
+spec:
+    selector:
+        app: dotty-reverb
+    ports:
+        - name: http
+          port: 8081
+          targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: dotty-reverb
+    namespace: dotty
+spec:
+    replicas: 1
+    selector:
+        matchLabels:
+            app: dotty-reverb
+    template:
+        metadata:
+            labels:
+                app: dotty-reverb
+        spec:
+            containers:
+                - name: reverb
+                  image: dotty-app:dev
+                  imagePullPolicy: IfNotPresent
+                  command: ['./app', 'reverb:start']
+                  ports:
+                      - containerPort: 8081
+                        name: http
+                  envFrom:
+                      - configMapRef:
+                            name: dotty-config
+                      - secretRef:
+                            name: dotty-secrets
+                  resources:
+                      requests:
+                          cpu: 50m
+                          memory: 64Mi
+                      limits:
+                          cpu: 500m
+                          memory: 256Mi

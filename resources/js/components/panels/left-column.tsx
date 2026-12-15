@@ -1,9 +1,9 @@
 'use client';
 
-import { useState, useTransition, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import { router } from '@inertiajs/react';
 import { toast } from 'sonner';
 import { ArrowDown, ArrowUp, Pencil, Plus, UserPlus } from 'lucide-react';
-import { reorderDepartments } from '@/app/(routes)/workspace/team-actions';
 import { cn } from '@/lib/utils';
 import { floorColors } from '@/lib/office/floors';
 import { STATUS_META } from '@/lib/office/status';
@@ -46,11 +46,10 @@ export function LeftColumn() {
 function FloorsPanel(accordion: AccordionProps) {
     const { snapshot, floors, botsByFloor, departmentById, focusedFloorId, focusFloor, canEdit, openEditor } =
         useOffice();
-    const { refreshOffice } = useOffice();
     const departments = [...departmentById.values()];
     const [order, setOrder] = useState<string[] | null>(null); // optimistic order while saving
     const [error, setError] = useState<string | null>(null);
-    const [pending, startTransition] = useTransition();
+    const [pending, setPending] = useState(false);
     const shown = order ? order.map((id) => floors.find((f) => f.id === id)!).filter(Boolean) : floors;
     const movable = shown.filter((f) => f.kind !== 'head');
 
@@ -64,15 +63,24 @@ function FloorsPanel(accordion: AccordionProps) {
         const head = shown.filter((f) => f.kind === 'head').map((f) => f.id);
         setOrder([...head, ...[...bottomUp].reverse()]);
         setError(null);
-        startTransition(async () => {
-            const res = await reorderDepartments(snapshot.workspace.id, bottomUp);
-            if (!res.ok) {
-                setError(res.error);
-                toast.error('无法调整楼层顺序', { description: res.error });
-            }
-            void refreshOffice();
-            setOrder(null);
-        });
+        setPending(true);
+        router.post(
+            `/workspace/${snapshot.workspace.id}/departments/order`,
+            { bottomUp },
+            {
+                preserveState: true,
+                preserveScroll: true,
+                onSuccess: () => setOrder(null),
+                onError: (errors) => {
+                    const first = Object.values(errors)[0];
+                    const message = first ? String(first) : '无法调整楼层顺序，请重试。';
+                    setError(message);
+                    toast.error('无法调整楼层顺序', { description: message });
+                    setOrder(null);
+                },
+                onFinish: () => setPending(false),
+            },
+        );
     };
 
     return (

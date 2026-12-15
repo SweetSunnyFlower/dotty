@@ -2,782 +2,358 @@ package actions
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/google/uuid"
 	laravel "go.laravel.com"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
-	"go.laravel.com/rate"
+	"go.laravel.com/queue"
 
 	"app/services"
-	"app/support/backendauth"
 	"app/support/messaging"
 )
 
-const (
-	chatStatePrefix = "chat-sdk"
-	slackInstallKey = "slack:installation:"
-	answerPrefix    = "dotty:awaiting-answer"
-)
+type ChannelInput struct {
+	WebhookURL    string `json:"webhookUrl"`
+	SigningSecret string `json:"signingSecret"`
+	Name          string `json:"name"`
+}
 
 type channelLink struct {
-	WorkspaceID string
-	OwnerID     string
-	Provider    string
-	ExternalID  string
-	Meta        map[string]any
+	WorkspaceID   string
+	Provider      string
+	WebhookURL    string
+	SigningSecret string
 }
 
-type ChannelTurnResult struct {
-	BotName string
-	IsHead  bool
-	Reply   string
-}
-
-type channelBot struct {
-	ID   string `db:"id"`
-	Name string `db:"name"`
-	Role string `db:"role"`
+type channelConnection struct {
+	Provider      string `db:"provider"`
+	Name          string `db:"name"`
+	WebhookURL    string `db:"webhook_url"`
+	SigningSecret string `db:"signing_secret"`
 }
 
 func ChannelStatus(ctx context.Context, workspaceID, userID string) (map[string]any, error) {
-	if !ownedWorkspace(ctx, workspaceID, userID) {
-		return nil, errors.New("工作空间不存在。")
+	if _, ok, err := ownedWorkspaceName(ctx, workspaceID, userID); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, userError(http.StatusNotFound, "工作空间不存在。")
 	}
-	rows, err := db.Select[struct {
-		Provider string                  `db:"provider"`
-		Meta     db.JSON[map[string]any] `db:"meta"`
-	}](ctx,
-		`select provider::text, meta from connections
-		 where workspace_id = cast(? as uuid) and status = 'active'
-		   and provider in ('telegram', 'slack')`,
-		workspaceID,
-	)
+	rows, err := db.Table("channel_connections").
+		Select("provider", "name").
+		WhereEq("workspace_id", workspaceID).
+		Get[channelConnection](ctx)
 	if err != nil {
 		return nil, err
 	}
-	var telegramMeta, slackMeta map[string]any
+	channels := map[string]any{
+		messaging.ProviderWeCom:    map[string]any{"connected": false, "name": nil},
+		messaging.ProviderDingTalk: map[string]any{"connected": false, "name": nil},
+		messaging.ProviderFeishu:   map[string]any{"connected": false, "name": nil},
+	}
 	for _, row := range rows {
-		switch row.Provider {
-		case "telegram":
-			telegramMeta = row.Meta.V
-		case "slack":
-			slackMeta = row.Meta.V
+		if !messaging.ValidChannelProvider(row.Provider) {
+			continue
 		}
-	}
-	svc := services.From(ctx)
-	var telegramLinked, slackLinked any
-	if telegramMeta != nil {
-		telegramLinked = map[string]any{"username": nullableText(telegramMeta["username"])}
-	}
-	if slackMeta != nil {
-		slackLinked = map[string]any{"teamName": nullableText(slackMeta["team_name"])}
-	}
-	botUsername := any(nil)
-	if svc.TelegramUsername != "" {
-		botUsername = svc.TelegramUsername
+		channels[row.Provider] = map[string]any{
+			"connected": true,
+			"name":      nullableText(row.Name),
+		}
 	}
 	return map[string]any{
 		"ok": true,
 		"status": map[string]any{
-			"stateReady": svc.DatabaseURL != "",
-			"publicUrl":  strings.HasPrefix(svc.ChatPublicURL, "https://"),
-			"telegram": map[string]any{
-				"configured":  telegramConfigured(svc),
-				"botUsername": botUsername,
-				"linked":      telegramLinked,
-			},
-			"slack": map[string]any{
-				"configured": slackConfigured(svc),
-				"linked":     slackLinked,
-			},
+			"stateReady": true,
+			"channels":   channels,
 		},
 	}, nil
 }
 
-func CreateTelegramLink(ctx context.Context, workspaceID, userID string) (string, error) {
+func SaveChannel(ctx context.Context, workspaceID, userID, provider string, input ChannelInput) error {
+	provider, err := normalizeChannelProvider(provider)
+	if err != nil {
+		return err
+	}
+	workspaceName, ok, err := ownedWorkspaceName(ctx, workspaceID, userID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return userError(http.StatusNotFound, "工作空间不存在。")
+	}
+	input.Name = strings.TrimSpace(input.Name)
+	if len([]rune(input.Name)) > 80 {
+		return userError(http.StatusUnprocessableEntity, "群名称不能超过 80 个字符。")
+	}
+	input.SigningSecret = strings.TrimSpace(input.SigningSecret)
+	endpoint, err := messaging.ValidateChannelConfig(provider, input.WebhookURL, input.SigningSecret)
+	if err != nil {
+		return userError(http.StatusUnprocessableEntity, err.Error())
+	}
 	svc := services.From(ctx)
-	if !telegramConfigured(svc) {
-		return "", errors.New("服务端尚未配置 Telegram，请参考 .env.example 中的聊天渠道配置。")
+	notice := connectionTestNotification(workspaceID, workspaceName, provider, svc.SiteURL)
+	if err := svc.Channels.Send(ctx, provider, messaging.WebhookConfig{URL: endpoint, Secret: input.SigningSecret}, notice); err != nil {
+		return userError(http.StatusUnprocessableEntity, err.Error())
 	}
-	if !ownedWorkspace(ctx, workspaceID, userID) {
-		return "", errors.New("工作空间不存在。")
+	now := date.Now(ctx)
+	_, err = db.Table("channel_connections").Upsert(ctx, []db.Values{{
+		"workspace_id": workspaceID, "provider": provider, "name": input.Name,
+		"webhook_url": endpoint, "signing_secret": input.SigningSecret,
+		"last_tested_at": now, "updated_at": now,
+	}}, []string{"workspace_id", "provider"}, []string{"name", "webhook_url", "signing_secret", "last_tested_at", "updated_at"})
+	return err
+}
+
+func TestChannel(ctx context.Context, workspaceID, userID, provider string) error {
+	provider, err := normalizeChannelProvider(provider)
+	if err != nil {
+		return err
 	}
-	raw := make([]byte, 24)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
+	workspaceName, ok, err := ownedWorkspaceName(ctx, workspaceID, userID)
+	if err != nil {
+		return err
 	}
-	code := base64.RawURLEncoding.EncodeToString(raw)
-	if _, err := db.Exec(ctx,
-		`insert into telegram_link_codes (code, user_id, workspace_id)
-		 values (?, cast(? as uuid), cast(? as uuid))`,
-		code, userID, workspaceID,
-	); err != nil {
-		return "", err
+	if !ok {
+		return userError(http.StatusNotFound, "工作空间不存在。")
 	}
-	return "https://t.me/" + svc.TelegramUsername + "?start=" + code, nil
+	rows, err := db.Table("channel_connections").
+		Select("provider", "name", "webhook_url", "signing_secret").
+		WhereEq("workspace_id", workspaceID).
+		WhereEq("provider", provider).
+		Get[channelConnection](ctx)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return userError(http.StatusNotFound, "这个渠道尚未连接。")
+	}
+	connection := rows[0]
+	svc := services.From(ctx)
+	notice := connectionTestNotification(workspaceID, workspaceName, provider, svc.SiteURL)
+	if err := svc.Channels.Send(ctx, provider, messaging.WebhookConfig{
+		URL: connection.WebhookURL, Secret: connection.SigningSecret,
+	}, notice); err != nil {
+		return userError(http.StatusUnprocessableEntity, err.Error())
+	}
+	now := date.Now(ctx)
+	_, err = db.Table("channel_connections").
+		WhereEq("workspace_id", workspaceID).
+		WhereEq("provider", provider).
+		Update(ctx, db.Values{"last_tested_at": now, "updated_at": now})
+	return err
 }
 
 func UnlinkChannel(ctx context.Context, workspaceID, userID, provider string) error {
-	if provider != "telegram" && provider != "slack" {
-		return errors.New("不支持的聊天渠道。")
-	}
-	if !ownedWorkspace(ctx, workspaceID, userID) {
-		return errors.New("工作空间不存在。")
-	}
-	if provider == "slack" {
-		rows, _ := db.Select[string](ctx,
-			`select external_id from connections
-			 where workspace_id = cast(? as uuid) and provider = 'slack'`,
-			workspaceID,
-		)
-		if len(rows) > 0 {
-			_ = deleteSlackInstallation(ctx, rows[0])
-		}
-	}
-	_, err := db.Exec(ctx,
-		`delete from connections where workspace_id = cast(? as uuid) and provider = cast(? as connection_provider)`,
-		workspaceID, provider,
-	)
-	return err
-}
-
-func LinkTelegramAccount(ctx context.Context, code, telegramUserID, username string, chatID int64) (string, string, error) {
-	code = strings.TrimSpace(code)
-	if code == "" {
-		return "", "", errors.New("缺少关联码。")
-	}
-	var workspaceName, headName string
-	err := db.Transaction(ctx, func(txCtx context.Context) error {
-		rows, err := db.Select[struct {
-			WorkspaceID string `db:"workspace_id"`
-			UserID      string `db:"user_id"`
-			Workspace   string `db:"name"`
-		}](txCtx,
-			`select c.workspace_id::text, c.user_id::text, w.name
-			 from telegram_link_codes c
-			 join workspaces w on w.id = c.workspace_id and w.owner_id = c.user_id
-			 where c.code = ? and c.expires_at > now()`,
-			code,
-		)
-		if err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return errors.New("这个关联链接已过期，请在 Dotty 的“设置 → 渠道”中重新创建。")
-		}
-		row := rows[0]
-		workspaceName = row.Workspace
-		if _, err := db.Exec(txCtx,
-			`delete from connections
-			 where provider = 'telegram' and (external_id = ? or workspace_id = cast(? as uuid))`,
-			telegramUserID, row.WorkspaceID,
-		); err != nil {
-			return err
-		}
-		meta := map[string]any{"channel_id": strconv.FormatInt(chatID, 10), "username": username}
-		if _, err := db.Exec(txCtx,
-			`insert into connections (workspace_id, provider, external_id, meta, status)
-			 values (cast(? as uuid), 'telegram', ?, cast(? as jsonb), 'active')`,
-			row.WorkspaceID, telegramUserID, db.NewJSON(meta),
-		); err != nil {
-			return err
-		}
-		if _, err := db.Exec(txCtx, `delete from telegram_link_codes where code = ?`, code); err != nil {
-			return err
-		}
-		names, _ := db.Select[string](txCtx,
-			`select name from bots where workspace_id = cast(? as uuid) and role = 'head' order by created_at limit 1`,
-			row.WorkspaceID,
-		)
-		if len(names) > 0 {
-			headName = names[0]
-		}
-		return nil
-	})
-	return workspaceName, headName, err
-}
-
-func TelegramLinkForUser(ctx context.Context, telegramUserID string) (*channelLink, error) {
-	return findChannelLink(ctx, "telegram", telegramUserID, "")
-}
-
-func SaveSlackInstallation(ctx context.Context, teamID string, install messaging.SlackInstallation) error {
-	svc := services.From(ctx)
-	encrypted, err := svc.Slack.EncryptToken(install.BotToken)
+	provider, err := normalizeChannelProvider(provider)
 	if err != nil {
 		return err
 	}
-	value, err := json.Marshal(map[string]any{
-		"botToken":  encrypted,
-		"botUserId": install.BotUserID,
-		"teamName":  install.TeamName,
-	})
-	if err != nil {
+	if _, ok, err := ownedWorkspaceName(ctx, workspaceID, userID); err != nil {
 		return err
+	} else if !ok {
+		return userError(http.StatusNotFound, "工作空间不存在。")
 	}
-	_, err = db.Exec(ctx,
-		`insert into chat_state_cache (key_prefix, cache_key, value, expires_at)
-		 values (?, ?, ?, null)
-		 on conflict (key_prefix, cache_key) do update
-		 set value = excluded.value, expires_at = null, updated_at = now()`,
-		chatStatePrefix, slackInstallKey+teamID, string(value),
-	)
+	_, err = db.Table("channel_connections").
+		WhereEq("workspace_id", workspaceID).
+		WhereEq("provider", provider).
+		Delete(ctx)
 	return err
 }
 
-func LoadSlackInstallation(ctx context.Context, teamID string) (messaging.SlackInstallation, error) {
-	rows, err := db.Select[string](ctx,
-		`select value from chat_state_cache
-		 where key_prefix = ? and cache_key = ? and (expires_at is null or expires_at > now())`,
-		chatStatePrefix, slackInstallKey+teamID,
-	)
-	if err != nil || len(rows) == 0 {
-		return messaging.SlackInstallation{}, errors.New("Slack 尚未安装或安装信息已失效。")
-	}
-	var raw struct {
-		BotToken  json.RawMessage `json:"botToken"`
-		BotUserID string          `json:"botUserId"`
-		TeamName  string          `json:"teamName"`
-	}
-	if err := json.Unmarshal([]byte(rows[0]), &raw); err != nil {
-		return messaging.SlackInstallation{}, err
-	}
-	var token string
-	if err := json.Unmarshal(raw.BotToken, &token); err != nil {
-		var encrypted messaging.EncryptedValue
-		if err := json.Unmarshal(raw.BotToken, &encrypted); err != nil {
-			return messaging.SlackInstallation{}, err
-		}
-		token, err = services.From(ctx).Slack.DecryptToken(encrypted)
-		if err != nil {
-			return messaging.SlackInstallation{}, err
-		}
-	}
-	return messaging.SlackInstallation{BotToken: token, BotUserID: raw.BotUserID, TeamName: raw.TeamName}, nil
+type DeliverInboxNotification struct {
+	ItemID string `json:"itemId"`
 }
 
-func SaveSlackLink(ctx context.Context, workspaceID, teamID, userID, teamName string) error {
-	return db.Transaction(ctx, func(txCtx context.Context) error {
-		if _, err := db.Exec(txCtx,
-			`delete from connections
-			 where provider = 'slack' and (external_id = ? or workspace_id = cast(? as uuid))`,
-			teamID, workspaceID,
-		); err != nil {
-			return err
-		}
-		_, err := db.Exec(txCtx,
-			`insert into connections (workspace_id, provider, external_id, meta, status)
-			 values (cast(? as uuid), 'slack', ?, cast(? as jsonb), 'active')`,
-			workspaceID, teamID,
-			db.NewJSON(map[string]any{"user_id": userID, "team_name": teamName}),
-		)
-		return err
-	})
+func (DeliverInboxNotification) JobName() string { return "channels.inbox" }
+
+func (DeliverInboxNotification) JobOptions() queue.Options {
+	return queue.Options{Tries: 4, Backoff: []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute}}
 }
 
-func deleteSlackInstallation(ctx context.Context, teamID string) error {
-	_, err := db.Exec(ctx,
-		`delete from chat_state_cache where key_prefix = ? and cache_key = ?`,
-		chatStatePrefix, slackInstallKey+teamID,
-	)
-	return err
+func (j DeliverInboxNotification) Handle(ctx context.Context) error {
+	return notifyInboxItem(ctx, j.ItemID)
 }
 
-func ChannelLinkForSlack(ctx context.Context, teamID, userID string) (*channelLink, error) {
-	return findChannelLink(ctx, "slack", teamID, userID)
-}
-
-func findChannelLink(ctx context.Context, provider, externalID, slackUserID string) (*channelLink, error) {
-	rows, err := db.Select[struct {
-		WorkspaceID string                  `db:"workspace_id"`
-		OwnerID     string                  `db:"owner_id"`
-		Provider    string                  `db:"provider"`
-		ExternalID  string                  `db:"external_id"`
-		Meta        db.JSON[map[string]any] `db:"meta"`
-	}](ctx,
-		`select c.workspace_id::text, w.owner_id::text, c.provider::text, c.external_id, c.meta
-		 from connections c
-		 join workspaces w on w.id = c.workspace_id
-		 where c.provider = cast(? as connection_provider)
-		   and c.external_id = ? and c.status = 'active'`,
-		provider, externalID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	row := rows[0]
-	if provider == "slack" {
-		linkedUser, _ := row.Meta.V["user_id"].(string)
-		if linkedUser == "" || linkedUser != slackUserID {
-			return nil, nil
-		}
-	}
-	return &channelLink{
-		WorkspaceID: row.WorkspaceID, OwnerID: row.OwnerID, Provider: row.Provider,
-		ExternalID: row.ExternalID, Meta: row.Meta.V,
-	}, nil
-}
-
-func ChannelBotList(ctx context.Context, workspaceID string) []string {
-	rows, err := db.Select[struct {
-		Name string `db:"name"`
-		Role string `db:"role"`
-	}](ctx,
-		`select name, role::text from bots where workspace_id = cast(? as uuid) order by created_at`,
-		workspaceID,
-	)
-	if err != nil {
-		return nil
-	}
-	names := make([]string, 0, len(rows))
-	for _, row := range rows {
-		label := row.Name
-		if row.Role == "head" {
-			label += "（默认接收消息）"
-		}
-		names = append(names, "• "+label)
-	}
-	return names
-}
-
-func RunChannelTurn(ctx context.Context, workspaceID, ownerID, text, via string) ChannelTurnResult {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return ChannelTurnResult{BotName: "Dotty", IsHead: true, Reply: "目前只支持文字消息。"}
-	}
-	if _, err := rate.Attempt(ctx, "chat:workspace:"+workspaceID, rate.PerMinute(20)); err != nil {
-		return ChannelTurnResult{BotName: "Dotty", IsHead: true, Reply: "消息发送过于频繁，请稍后重试。"}
-	}
-	bots, err := db.Select[channelBot](ctx,
-		`select id::text, name, role::text from bots
-		 where workspace_id = cast(? as uuid) order by created_at`,
-		workspaceID,
-	)
-	if err != nil || len(bots) == 0 {
-		return ChannelTurnResult{BotName: "Dotty", IsHead: true, Reply: "这个工作空间还没有 Bot。"}
-	}
-	selected, routedText := routeChannelMessage(text, bots)
-	botID, botName, role := "", "", ""
-	if selected != nil {
-		botID, botName, role = selected.ID, selected.Name, selected.Role
-	} else {
-		for _, bot := range bots {
-			if bot.Role == "head" {
-				botID, botName, role = bot.ID, bot.Name, bot.Role
-				break
-			}
-		}
-	}
-	if botID == "" {
-		return ChannelTurnResult{BotName: "Dotty", IsHead: true, Reply: "这个工作空间没有可接收消息的 Bot。"}
-	}
-	message := ChatInputMessage{
-		ID: via + "-" + uuid.NewString()[:16], Role: "user",
-		Parts:   []map[string]any{{"type": "text", "text": truncateRunes(routedText, 4000)}},
-		Channel: via,
-	}
-	var reply strings.Builder
-	streamErr := RunChatStream(ctx, ownerID, botID, message, func(event map[string]any) error {
-		switch event["type"] {
-		case "text-delta":
-			if delta, ok := event["delta"].(string); ok {
-				reply.WriteString(delta)
-			}
-		case "error":
-			if text, ok := event["errorText"].(string); ok && reply.Len() == 0 {
-				reply.WriteString(text)
-			}
-		}
-		return nil
-	})
-	textReply := strings.TrimSpace(reply.String())
-	if streamErr != nil {
-		if errors.Is(streamErr, ErrNoDeepSeek) {
-			textReply = "聊天需要 DeepSeek API Key，请在服务端环境变量中添加 DEEPSEEK_API_KEY。"
-		} else if textReply == "" {
-			textReply = "回复时出了点问题，请稍后重试。"
-		}
-	}
-	if textReply == "" {
-		textReply = "已完成。"
-	}
-	return ChannelTurnResult{BotName: botName, IsHead: role == "head", Reply: truncateRunes(textReply, 3800)}
-}
-
-func routeChannelMessage(text string, bots []channelBot) (*channelBot, string) {
-	trimmed := strings.TrimSpace(text)
-	if !strings.HasPrefix(trimmed, "@") {
-		return nil, trimmed
-	}
-	after := strings.ToLower(trimmed[1:])
-	ordered := append([]channelBot(nil), bots...)
-	sort.SliceStable(ordered, func(i, j int) bool { return len(ordered[i].Name) > len(ordered[j].Name) })
-	for _, bot := range ordered {
-		name := strings.ToLower(bot.Name)
-		if !strings.HasPrefix(after, name) {
-			continue
-		}
-		rest := after[len(name):]
-		if rest != "" && !strings.ContainsRune(" \t\r\n,:", rune(rest[0])) {
-			continue
-		}
-		selected := bot
-		remainder := strings.TrimLeft(trimmed[1+len(bot.Name):], " \t\r\n,:")
-		return &selected, remainder
-	}
-	return nil, trimmed
-}
-
-func NotifyInboxItem(ctx context.Context, itemID string) {
-	rows, err := db.Select[struct {
+func notifyInboxItem(ctx context.Context, itemID string) error {
+	rows, err := db.Table("inbox_items as i").
+		LeftJoin("bots as b", "b.id", "=", "i.bot_id").
+		Select("i.workspace_id", "i.kind", "i.action", "i.title", "i.preview", "b.name as bot_name").
+		WhereEq("i.id", itemID).
+		Limit(1).
+		Get[struct {
 		WorkspaceID string                  `db:"workspace_id"`
 		Kind        string                  `db:"kind"`
 		Action      *string                 `db:"action"`
 		Title       string                  `db:"title"`
 		Preview     db.JSON[map[string]any] `db:"preview"`
-		BotName     string                  `db:"bot_name"`
-	}](ctx,
-		`select i.workspace_id::text, i.kind::text, i.action::text, i.title, i.preview,
-		        coalesce(b.name, 'Bot') as bot_name
-		 from inbox_items i left join bots b on b.id = i.bot_id
-		 where i.id = cast(? as uuid)`,
-		itemID,
-	)
+		BotName     *string                 `db:"bot_name"`
+	}](ctx)
 	if err != nil || len(rows) == 0 {
-		return
+		return err
 	}
 	item := rows[0]
-	links, _ := linksForWorkspace(ctx, item.WorkspaceID, "")
-	for _, link := range links {
-		text, buttons := inboxMessage(item.Kind, item.Action, item.Title, item.Preview.V, item.BotName, itemID)
-		if link.Provider == "telegram" {
-			chatID, _ := strconv.ParseInt(fmt.Sprint(link.Meta["channel_id"]), 10, 64)
-			if chatID != 0 {
-				_ = services.From(ctx).Telegram.SendMessage(ctx, chatID, text, buttons)
-			}
-			continue
-		}
-		blocks := slackActionBlocks(itemID, item.Kind, item.Action, item.Title, text)
-		_ = postToSlackLink(ctx, link, text, blocks)
+	botName := "Bot"
+	if item.BotName != nil && *item.BotName != "" {
+		botName = *item.BotName
 	}
+	svc := services.From(ctx)
+	notice := inboxNotification(item.WorkspaceID, svc.SiteURL, item.Kind, item.Action, item.Title, item.Preview.V, botName)
+	return deliverChannelNotification(ctx, item.WorkspaceID, notice)
 }
 
 func NotifyInboxItemAsync(ctx context.Context, itemID string) {
-	laravel.Background(ctx, func(background context.Context) error {
-		NotifyInboxItem(background, itemID)
-		return nil
-	})
+	if _, err := queue.Dispatch(ctx, DeliverInboxNotification{ItemID: itemID}); err != nil && ctx.Err() == nil {
+		laravel.Report(ctx, err)
+	}
 }
 
-func NotifyWorkspace(ctx context.Context, workspaceID, text, only string) {
-	links, _ := linksForWorkspace(ctx, workspaceID, only)
+type DeliverTaskCompletedNotification struct {
+	WorkspaceID string `json:"workspaceId"`
+	TaskID      string `json:"taskId"`
+	BotName     string `json:"botName"`
+	Title       string `json:"title"`
+	Report      string `json:"report"`
+}
+
+func (DeliverTaskCompletedNotification) JobName() string { return "channels.task-completed" }
+
+func (DeliverTaskCompletedNotification) JobOptions() queue.Options {
+	return queue.Options{Tries: 4, Backoff: []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute}}
+}
+
+func (j DeliverTaskCompletedNotification) Handle(ctx context.Context) error {
+	return notifyTaskCompleted(ctx, j.WorkspaceID, j.TaskID, j.BotName, j.Title, j.Report)
+}
+
+func notifyTaskCompleted(ctx context.Context, workspaceID, taskID, botName, title, report string) error {
+	svc := services.From(ctx)
+	base := strings.TrimRight(svc.SiteURL, "/")
+	notice := messaging.Notification{
+		Title:     "Dotty · 任务已完成",
+		Text:      fmt.Sprintf("**%s 已完成：%s**\n\n%s", botName, title, report),
+		LinkTitle: "查看任务",
+		LinkURL:   base + "/workspace/" + url.PathEscape(workspaceID) + "?board=1&task=" + url.QueryEscape(taskID),
+	}
+	return deliverChannelNotification(ctx, workspaceID, notice)
+}
+
+func NotifyTaskCompletedAsync(ctx context.Context, workspaceID, taskID, botName, title, report string) {
+	_, err := queue.Dispatch(ctx, DeliverTaskCompletedNotification{
+		WorkspaceID: workspaceID, TaskID: taskID, BotName: botName, Title: title, Report: report,
+	})
+	if err != nil && ctx.Err() == nil {
+		laravel.Report(ctx, err)
+	}
+}
+
+func deliverChannelNotification(ctx context.Context, workspaceID string, notice messaging.Notification) error {
+	links, err := linksForWorkspace(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	svc := services.From(ctx)
+	var failures []error
 	for _, link := range links {
-		text := truncateRunes(text, 3800)
-		if link.Provider == "telegram" {
-			chatID, _ := strconv.ParseInt(fmt.Sprint(link.Meta["channel_id"]), 10, 64)
-			if chatID != 0 {
-				_ = services.From(ctx).Telegram.SendMessage(ctx, chatID, text, nil)
-			}
-			continue
+		if err := svc.Channels.Send(ctx, link.Provider, messaging.WebhookConfig{
+			URL: link.WebhookURL, Secret: link.SigningSecret,
+		}, notice); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", link.Provider, err))
 		}
-		_ = postToSlackLink(ctx, link, text, nil)
 	}
+	return errors.Join(failures...)
 }
 
-func NotifyWorkspaceAsync(ctx context.Context, workspaceID, text, only string) {
-	laravel.Background(ctx, func(background context.Context) error {
-		NotifyWorkspace(background, workspaceID, text, only)
-		return nil
-	})
-}
-
-func linksForWorkspace(ctx context.Context, workspaceID, only string) ([]channelLink, error) {
-	query := `select c.workspace_id::text, w.owner_id::text, c.provider::text, c.external_id, c.meta
-	          from connections c join workspaces w on w.id = c.workspace_id
-	          where c.workspace_id = cast(? as uuid) and c.status = 'active'
-	            and c.provider in ('telegram', 'slack')`
-	args := []any{workspaceID}
-	if only != "" {
-		query += ` and c.provider = cast(? as connection_provider)`
-		args = append(args, only)
-	}
-	rows, err := db.Select[struct {
-		WorkspaceID string                  `db:"workspace_id"`
-		OwnerID     string                  `db:"owner_id"`
-		Provider    string                  `db:"provider"`
-		ExternalID  string                  `db:"external_id"`
-		Meta        db.JSON[map[string]any] `db:"meta"`
-	}](ctx, query, args...)
+func linksForWorkspace(ctx context.Context, workspaceID string) ([]channelLink, error) {
+	rows, err := db.Table("channel_connections").
+		Select("provider", "name", "webhook_url", "signing_secret").
+		WhereEq("workspace_id", workspaceID).
+		Get[channelConnection](ctx)
 	if err != nil {
 		return nil, err
 	}
 	links := make([]channelLink, 0, len(rows))
 	for _, row := range rows {
+		if !messaging.ValidChannelProvider(row.Provider) {
+			continue
+		}
 		links = append(links, channelLink{
-			WorkspaceID: row.WorkspaceID, OwnerID: row.OwnerID, Provider: row.Provider,
-			ExternalID: row.ExternalID, Meta: row.Meta.V,
+			WorkspaceID: workspaceID, Provider: row.Provider,
+			WebhookURL: row.WebhookURL, SigningSecret: row.SigningSecret,
 		})
 	}
 	return links, nil
 }
 
-func postToSlackLink(ctx context.Context, link channelLink, text string, blocks []map[string]any) error {
-	install, err := LoadSlackInstallation(ctx, link.ExternalID)
-	if err != nil {
-		return err
+func inboxNotification(workspaceID, siteURL, kind string, action *string, title string, preview map[string]any, botName string) messaging.Notification {
+	base := strings.TrimRight(siteURL, "/")
+	notice := messaging.Notification{
+		LinkTitle: "打开 Dotty 处理",
+		LinkURL:   base + "/workspace/" + url.PathEscape(workspaceID) + "#waiting",
 	}
-	channel, threadTS := slackDestination(link.Meta)
-	if channel == "" {
-		userID := stringValue(link.Meta["user_id"])
-		if userID == "" {
-			return errors.New("Slack 关联缺少安装用户。")
-		}
-		channel, err = services.From(ctx).Slack.OpenDM(ctx, install.BotToken, userID)
-		if err != nil {
-			return err
-		}
-	}
-	_, err = services.From(ctx).Slack.PostMessage(ctx, install.BotToken, messaging.SlackMessage{
-		Channel: channel, ThreadTS: threadTS, Text: text, Blocks: blocks,
-	})
-	return err
-}
-
-func slackDestination(meta map[string]any) (string, string) {
-	threadID := stringValue(meta["thread_id"])
-	if threadID == "" {
-		return "", ""
-	}
-	channel, root, found := strings.Cut(threadID, ":")
-	if !found {
-		return threadID, ""
-	}
-	return channel, root
-}
-
-func inboxMessage(kind string, action *string, title string, preview map[string]any, botName, itemID string) (string, [][]map[string]any) {
-	if kind == "question" {
-		text := "❓ " + botName + " 向你提问\n\n" + title
+	switch kind {
+	case "question":
+		notice.Title = "Dotty · 待你回答"
+		notice.Text = "❓ **" + botName + " 向你提问**\n\n" + title
 		if details := stringValue(preview["text"]); details != "" {
-			text += "\n\n" + details
+			notice.Text += "\n\n" + details
 		}
-		return text, [][]map[string]any{{
-			{"text": "回答", "callback_data": "an:" + itemID},
-			{"text": "跳过", "callback_data": "sk:" + itemID},
-		}}
-	}
-	if kind == "access" {
+	case "access":
+		notice.Title = "Dotty · 权限申请"
 		appName := stringValue(preview["app_name"])
 		if appName == "" {
 			appName = "GitHub"
 		}
-		text := "🔑 " + botName + " 需要 " + appName + "\n\n" + title
-		return text, [][]map[string]any{{
-			{"text": "授予权限", "callback_data": "ga:" + itemID},
-			{"text": "暂不", "callback_data": "no:" + itemID},
-		}}
-	}
-	verb := "执行操作"
-	if action != nil {
-		verb = map[string]string{
-			"send": "发送", "pay": "支付", "publish": "发布", "delete": "删除",
-			"merge": "合并", "create_bot": "添加 Bot", "create_department": "添加楼层",
-			"create_routine": "创建例行任务",
-		}[*action]
-		if verb == "" {
-			verb = "执行操作"
-		}
-	}
-	return "✋ " + botName + " 想要" + verb + "\n\n" + title, [][]map[string]any{{
-		{"text": "批准", "callback_data": "ap:" + itemID},
-		{"text": "拒绝", "callback_data": "rj:" + itemID},
-	}}
-}
-
-func slackActionBlocks(itemID, kind string, action *string, title, text string) []map[string]any {
-	elements := []map[string]any{}
-	if kind == "question" {
-		elements = append(elements,
-			slackButton("回答", "an", itemID, "primary"),
-			slackButton("跳过", "sk", itemID, ""),
-		)
-	} else if kind == "access" {
-		elements = append(elements,
-			slackButton("授予权限", "ga", itemID, "primary"),
-			slackButton("暂不", "no", itemID, "danger"),
-		)
-	} else {
-		label := "批准"
-		if action != nil && *action == "merge" {
-			label = "合并"
-		}
-		elements = append(elements,
-			slackButton(label, "ap", itemID, "primary"),
-			slackButton("拒绝", "rj", itemID, "danger"),
-		)
-	}
-	return []map[string]any{
-		{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": truncateRunes(text, 2900)}},
-		{"type": "actions", "elements": elements},
-	}
-}
-
-func slackButton(label, id, value, style string) map[string]any {
-	element := map[string]any{
-		"type": "button", "action_id": id, "value": value,
-		"text": map[string]any{"type": "plain_text", "text": label},
-	}
-	if style != "" {
-		element["style"] = style
-	}
-	return element
-}
-
-func DecideChannelInbox(ctx context.Context, link channelLink, action, itemID, answer string) string {
-	if _, err := uuid.Parse(itemID); err != nil {
-		return "事项不存在。"
-	}
-	rows, err := db.Select[string](ctx,
-		`select workspace_id::text from inbox_items where id = cast(? as uuid)`,
-		itemID,
-	)
-	if err != nil || len(rows) == 0 || rows[0] != link.WorkspaceID {
-		return "事项不存在，或者不属于当前工作空间。"
-	}
-	authCtx := backendauth.WithUserID(ctx, link.OwnerID)
-	var errDecision error
-	switch action {
-	case "ap":
-		errDecision = DecideApproval(authCtx, itemID, ApprovalInput{Decision: "approve"})
-	case "rj":
-		errDecision = DecideApproval(authCtx, itemID, ApprovalInput{Decision: "reject"})
-	case "an":
-		// The caller stores the pending answer after sending this prompt.
-	case "ans":
-		errDecision = AnswerQuestion(authCtx, itemID, answer)
-	case "sk":
-		errDecision = SkipQuestion(authCtx, itemID)
-	case "ga":
-		errDecision = GrantAppAccess(authCtx, itemID)
-	case "no":
-		errDecision = DeclineAccess(authCtx, itemID)
+		notice.Text = "🔑 **" + botName + " 需要 " + appName + "**\n\n" + title
 	default:
-		if strings.HasPrefix(action, "h") {
-			index, parseErr := strconv.Atoi(strings.TrimPrefix(action, "h"))
-			if parseErr == nil {
-				botID, holderErr := accessHolderBotID(ctx, itemID, index)
-				if holderErr != nil {
-					return holderErr.Error()
-				}
-				errDecision = HandOffForApp(authCtx, itemID, botID)
+		notice.Title = "Dotty · 待你审批"
+		verb := "执行操作"
+		if action != nil {
+			if labels := map[string]string{
+				"send": "发送", "pay": "支付", "publish": "发布", "delete": "删除",
+				"merge": "合并", "create_bot": "添加 Bot", "create_department": "添加楼层",
+				"create_routine": "创建例行任务",
+			}; labels[*action] != "" {
+				verb = labels[*action]
 			}
-		} else {
-			return "未知操作。"
 		}
+		notice.Text = "✋ **" + botName + " 想要" + verb + "**\n\n" + title
 	}
-	if errDecision != nil {
-		if _, message, ok := Failure(errDecision); ok {
-			return message
-		}
-		return "操作失败，请稍后重试。"
-	}
-	message := map[string]string{
-		"ap": "已批准，Bot 会继续执行。", "rj": "已拒绝，没有执行操作。",
-		"sk": "已跳过，Bot 会自行判断。", "ga": "权限已授予。",
-		"no": "已取消，Bot 会继续处理。",
-	}[action]
-	if message == "" && strings.HasPrefix(action, "h") {
-		return "已移交，Bot 会继续处理。"
-	}
-	return message
+	return notice
 }
 
-func accessHolderBotID(ctx context.Context, itemID string, index int) (string, error) {
-	rows, err := db.Select[db.JSON[map[string]any]](ctx,
-		`select preview from inbox_items where id = cast(? as uuid)`,
-		itemID,
-	)
-	if err != nil || len(rows) == 0 {
-		return "", errors.New("这个事项已不存在。")
+func connectionTestNotification(workspaceID, workspaceName, provider, siteURL string) messaging.Notification {
+	base := strings.TrimRight(siteURL, "/")
+	return messaging.Notification{
+		Title:     "Dotty · 渠道连接成功",
+		Text:      fmt.Sprintf("已成功连接 **%s**，工作空间：**%s**。\n\n后续的任务报告、审批待办和提问提醒会推送到这里。", messaging.ChannelProviderName(provider), workspaceName),
+		LinkTitle: "打开办公室",
+		LinkURL:   base + "/workspace/" + url.PathEscape(workspaceID),
 	}
-	holders, _ := rows[0].V["holders"].([]any)
-	if index < 0 || index >= len(holders) {
-		return "", errors.New("这个 Bot 已不可用。")
-	}
-	holder, _ := holders[index].(map[string]any)
-	id := stringValue(holder["id"])
-	if id == "" {
-		return "", errors.New("这个 Bot 已不可用。")
-	}
-	return id, nil
 }
 
-func SavePendingAnswer(ctx context.Context, key, itemID string) error {
-	_, err := db.Exec(ctx,
-		`insert into chat_state_cache (key_prefix, cache_key, value, expires_at)
-		 values (?, ?, ?, now() + interval '15 minutes')
-		 on conflict (key_prefix, cache_key) do update
-		 set value = excluded.value, expires_at = excluded.expires_at, updated_at = now()`,
-		answerPrefix, key, itemID,
-	)
-	return err
-}
-
-func TakePendingAnswer(ctx context.Context, key string) string {
-	rows, err := db.Select[string](ctx,
-		`delete from chat_state_cache
-		 where key_prefix = ? and cache_key = ? and expires_at > now()
-		 returning value`,
-		answerPrefix, key,
-	)
-	if err != nil || len(rows) == 0 {
-		return ""
+func normalizeChannelProvider(provider string) (string, error) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if !messaging.ValidChannelProvider(provider) {
+		return "", userError(http.StatusUnprocessableEntity, "不支持的渠道。")
 	}
-	return rows[0]
+	return provider, nil
 }
 
-func SaveSlackThread(ctx context.Context, link channelLink, threadID string) {
-	if stringValue(link.Meta["thread_id"]) == threadID {
-		return
+func ownedWorkspaceName(ctx context.Context, workspaceID, userID string) (string, bool, error) {
+	workspace, ok, err := OwnedWorkspace(ctx, workspaceID, userID)
+	if err != nil {
+		return "", false, err
 	}
-	meta := cloneMap(link.Meta)
-	meta["thread_id"] = threadID
-	_, _ = db.Exec(ctx,
-		`update connections set meta = cast(? as jsonb)
-		 where provider = 'slack' and external_id = ? and workspace_id = cast(? as uuid)`,
-		db.NewJSON(meta), link.ExternalID, link.WorkspaceID,
-	)
-}
-
-func ownedWorkspace(ctx context.Context, workspaceID, userID string) bool {
-	if _, err := uuid.Parse(workspaceID); err != nil {
-		return false
+	if !ok {
+		return "", false, nil
 	}
-	rows, err := db.Select[int](ctx,
-		`select 1 from workspaces where id = cast(? as uuid) and owner_id = cast(? as uuid)`,
-		workspaceID, userID,
-	)
-	return err == nil && len(rows) > 0
-}
-
-func telegramConfigured(svc *services.Services) bool {
-	return svc.DatabaseURL != "" && svc.TelegramToken != "" &&
-		svc.TelegramWebhookID != "" && svc.TelegramUsername != ""
-}
-
-func slackConfigured(svc *services.Services) bool {
-	return svc.Slack.Configured()
+	return workspace.Name, true, nil
 }
 
 func nullableText(value any) any {
@@ -792,17 +368,9 @@ func stringValue(value any) string {
 	switch typed := value.(type) {
 	case string:
 		return typed
-	case json.Number:
-		return typed.String()
+	case float64:
+		return strconv.FormatFloat(typed, 'f', -1, 64)
 	default:
 		return ""
 	}
-}
-
-func cloneMap(source map[string]any) map[string]any {
-	clone := make(map[string]any, len(source))
-	for key, value := range source {
-		clone[key] = value
-	}
-	return clone
 }

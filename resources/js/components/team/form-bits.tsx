@@ -144,3 +144,13 @@ export function FormFooter({ children }: { children: ReactNode }) {
         </div>
     );
 }
+
+/** Full-width confirmation row for destructive dialog actions. */
+export function ConfirmDeleteBar({ children, actions }: { children: ReactNode; actions: ReactNode }) {
+    return (
+        <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-2 rounded-[12px] border border-[#b5473f]/30 bg-danger-bg/60 px-3 py-2.5 text-[13px] leading-snug text-ink">
+            <p className="min-w-[12rem] flex-1 break-words">{children}</p>
+            <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">{actions}</div>
+        </div>
+    );
+}

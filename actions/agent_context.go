@@ -2,13 +2,16 @@ package actions
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 
+	"app/models"
 	"app/support/deepseek"
 )
 
@@ -68,95 +71,43 @@ type StoredMessage struct {
 	Channel string
 }
 
-type botRow struct {
-	ID           string   `db:"id"`
-	WorkspaceID  string   `db:"workspace_id"`
-	DepartmentID string   `db:"department_id"`
-	Role         string   `db:"role"`
-	Name         string   `db:"name"`
-	Instructions string   `db:"instructions"`
-	ToolKeys     []string `db:"tool_keys"`
-	AppKeys      []string `db:"app_keys"`
-	Model        string   `db:"model"`
-}
-
-type workspaceRow struct {
-	Name         string `db:"name"`
-	OwnerID      string `db:"owner_id"`
-	DailyTaskCap int    `db:"daily_task_cap"`
-}
-
-type floorRow struct {
-	ID          string `db:"id"`
-	Name        string `db:"name"`
-	FloorIndex  int    `db:"floor_index"`
-	Description string `db:"description"`
-	Kind        string `db:"kind"`
-}
-
-type botRefRow struct {
-	ID           string   `db:"id"`
-	Name         string   `db:"name"`
-	Role         string   `db:"role"`
-	DepartmentID string   `db:"department_id"`
-	Instructions string   `db:"instructions"`
-	AppKeys      []string `db:"app_keys"`
-}
-
 func LoadAgentContext(ctx context.Context, botID, ownerID string) (*AgentContext, error) {
-	query := `select id::text, workspace_id::text, department_id::text, role::text, name,
-	                 instructions, tool_keys, app_keys, model
-	          from bots b
-	          where b.id = cast(? as uuid)`
-	args := []any{botID}
-	if ownerID != "" {
-		query += ` and exists (
-		  select 1 from workspaces w
-		  where w.id = b.workspace_id and w.owner_id = cast(? as uuid)
-		)`
-		args = append(args, ownerID)
-	}
-	bots, err := db.Select[botRow](ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	if len(bots) == 0 {
+	if _, err := uuid.Parse(botID); err != nil {
 		return nil, nil
 	}
-	bot := bots[0]
-
-	workspaces, err := db.Select[workspaceRow](ctx,
-		`select name, owner_id::text, daily_task_cap from workspaces where id = cast(? as uuid)`,
-		bot.WorkspaceID,
-	)
+	bot, err := model.Find[models.Bot](ctx, botID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
-	if len(workspaces) == 0 {
+
+	workspace, err := WorkspaceByID(ctx, bot.WorkspaceID)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if ownerID != "" && workspace.OwnerID != ownerID {
 		return nil, nil
 	}
 
-	floors, err := db.Select[floorRow](ctx,
-		`select id::text, name, floor_index, description, kind::text
-		 from departments where workspace_id = cast(? as uuid)
-		 order by floor_index desc`,
-		bot.WorkspaceID,
-	)
+	floors, err := model.Query[models.Department]().
+		WhereEq("workspace_id", bot.WorkspaceID).
+		OrderByDesc("floor_index").
+		Get(ctx)
 	if err != nil {
 		return nil, err
 	}
-	botRefs, err := db.Select[botRefRow](ctx,
-		`select id::text, name, role::text, department_id::text, instructions, app_keys
-		 from bots where workspace_id = cast(? as uuid)`,
-		bot.WorkspaceID,
-	)
+	botRefs, err := model.Query[models.Bot]().
+		WhereEq("workspace_id", bot.WorkspaceID).
+		Get(ctx)
 	if err != nil {
 		return nil, err
 	}
-	notes, err := db.Select[string](ctx,
-		`select content from bot_notes where bot_id = cast(? as uuid)`,
-		bot.ID,
-	)
+	notes, err := model.Query[models.BotNote]().WhereEq("bot_id", bot.ID).Get(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -178,15 +129,15 @@ func LoadAgentContext(ctx context.Context, botID, ownerID string) (*AgentContext
 			AppKeys:      nonNil(bot.AppKeys),
 			Model:        bot.Model,
 		},
-		Workspace:    workspaces[0].Name,
-		OwnerID:      workspaces[0].OwnerID,
-		DailyTaskCap: workspaces[0].DailyTaskCap,
+		Workspace:    workspace.Name,
+		OwnerID:      workspace.OwnerID,
+		DailyTaskCap: workspace.DailyTaskCap,
 		TimeZone:     "UTC",
 		Notes:        "",
 		OpenTasks:    openTasks,
 	}
 	if len(notes) > 0 {
-		context.Notes = notes[0]
+		context.Notes = notes[0].Content
 	}
 	for _, floor := range floors {
 		context.Floors = append(context.Floors, AgentFloor{
@@ -207,10 +158,7 @@ func LoadAgentContext(ctx context.Context, botID, ownerID string) (*AgentContext
 			AppKeys:      nonNil(ref.AppKeys),
 		})
 	}
-	zones, err := db.Select[string](ctx,
-		`select timezone from profiles where user_id = cast(? as uuid)`,
-		context.OwnerID,
-	)
+	zones, err := db.Table("profiles").WhereEq("user_id", context.OwnerID).Pluck[string](ctx, "timezone")
 	if err != nil {
 		return nil, err
 	}
@@ -221,17 +169,24 @@ func LoadAgentContext(ctx context.Context, botID, ownerID string) (*AgentContext
 }
 
 func loadOpenTasks(ctx context.Context, workspaceID, botID string, head bool) ([]OpenTask, error) {
-	query := `select id::text, title, status::text, assignee_bot_id::text, updated_at
-	          from tasks
-	          where workspace_id = cast(? as uuid)
-	            and status in ('backlog', 'doing', 'waiting_on_me')`
-	args := []any{workspaceID}
+	query := model.Query[models.Task]().
+		WhereEq("workspace_id", workspaceID).
+		WhereIn("status", []string{"backlog", "doing", "waiting_on_me"})
 	if !head {
-		query += ` and assignee_bot_id = cast(? as uuid)`
-		args = append(args, botID)
+		query = query.WhereEq("assignee_bot_id", botID)
 	}
-	query += ` order by updated_at desc limit 25`
-	return db.Select[OpenTask](ctx, query, args...)
+	rows, err := query.Latest("updated_at").Limit(25).Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tasks := make([]OpenTask, 0, len(rows))
+	for _, row := range rows {
+		tasks = append(tasks, OpenTask{
+			ID: row.ID, Title: row.Title, Status: row.Status,
+			AssigneeBotID: row.AssigneeBotID, UpdatedAt: row.UpdatedAt,
+		})
+	}
+	return tasks, nil
 }
 
 func BuildInstructions(ctx *AgentContext, now time.Time) string {
@@ -489,59 +444,64 @@ func truncateRunes(value string, limit int) string {
 
 func LoadChatHistory(ctx context.Context, botID, excludeUIID string) ([]StoredMessage, error) {
 	var divider *time.Time
-	dividers, err := db.Select[time.Time](ctx,
-		`select created_at from messages
-		 where bot_id = cast(? as uuid) and kind = 'divider'
-		 order by created_at desc limit 1`,
-		botID,
-	)
-	if err != nil {
+	latest, err := model.Query[models.Message]().
+		WhereEq("bot_id", botID).
+		WhereEq("kind", "divider").
+		Latest("created_at").
+		First(ctx)
+	if err != nil && !db.IsNotFound(err) {
 		return nil, err
 	}
-	if len(dividers) > 0 {
-		divider = &dividers[0]
+	if err == nil {
+		divider = &latest.CreatedAt
 	}
 
-	query := `select coalesce(ui_id, id::text), role::text, parts
-	          from messages
-	          where bot_id = cast(? as uuid) and kind = 'message'`
-	args := []any{botID}
+	query := model.Query[models.Message]().
+		WhereEq("bot_id", botID).
+		WhereEq("kind", "message")
 	if divider != nil {
-		query += ` and created_at > ?`
-		args = append(args, *divider)
+		query = query.WhereGt("created_at", *divider)
 	}
-	query += ` order by created_at desc limit 40`
-	rows, err := db.Select[struct {
-		ID    string                    `db:"id"`
-		Role  string                    `db:"role"`
-		Parts db.JSON[[]map[string]any] `db:"parts"`
-	}](ctx, query, args...)
+	rows, err := query.Latest("created_at").Limit(40).Get(ctx)
 	if err != nil {
 		return nil, err
 	}
 	history := make([]StoredMessage, 0, len(rows))
 	for index := len(rows) - 1; index >= 0; index-- {
 		row := rows[index]
-		if row.ID == excludeUIID {
+		id := row.ID
+		if row.UIID != nil && *row.UIID != "" {
+			id = *row.UIID
+		}
+		if id == excludeUIID {
 			continue
 		}
-		history = append(history, StoredMessage{ID: row.ID, Role: row.Role, Parts: row.Parts.V})
+		history = append(history, StoredMessage{ID: id, Role: row.Role, Parts: row.Parts.V})
 	}
 	return history, nil
 }
 
-func SaveUserMessage(ctx context.Context, bot AgentBot, message StoredMessage) error {
+func SaveUserMessage(ctx context.Context, bot AgentBot, message StoredMessage) (bool, error) {
 	channel := message.Channel
 	if channel == "" {
 		channel = "web"
 	}
-	_, err := db.Exec(ctx,
-		`insert into messages (workspace_id, bot_id, role, parts, channel, ui_id)
-		 values (cast(? as uuid), cast(? as uuid), 'user', cast(? as jsonb), ?, ?)
-		 on conflict (bot_id, ui_id) where ui_id is not null do nothing`,
-		bot.WorkspaceID, bot.ID, db.NewJSON(message.Parts), channel, message.ID,
-	)
-	return err
+	inserted, err := db.Table("messages").InsertOrIgnore(ctx, db.Values{
+		"workspace_id": bot.WorkspaceID,
+		"bot_id":       bot.ID,
+		"role":         "user",
+		"parts":        db.NewJSON(message.Parts),
+		"channel":      channel,
+		"ui_id":        message.ID,
+	})
+	if err != nil {
+		return false, err
+	}
+	if inserted > 0 {
+		botID := bot.ID
+		BroadcastWorkspaceChange(ctx, bot.WorkspaceID, "messages", "created", &botID, nil)
+	}
+	return inserted > 0, err
 }
 
 func LoadChatBotForUser(ctx context.Context, botID, userID string) (*AgentContext, error) {

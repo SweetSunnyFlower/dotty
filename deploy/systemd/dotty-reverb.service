@@ -1,0 +1,22 @@
+[Unit]
+Description=Dotty Laravel Reverb WebSocket server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dotty
+Group=dotty
+WorkingDirectory=/opt/dotty
+EnvironmentFile=/opt/dotty/.env
+Environment=APP_ENV=production
+ExecStart=/opt/dotty/app reverb:start
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

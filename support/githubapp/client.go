@@ -1,7 +1,6 @@
 package githubapp
 
 import (
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/hmac"
@@ -11,10 +10,9 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -22,6 +20,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.laravel.com/date"
+	"go.laravel.com/httpclient"
 )
 
 const (
@@ -40,8 +41,8 @@ type Config struct {
 }
 
 type Client struct {
-	Config Config
-	http   *http.Client
+	Config  Config
+	timeout time.Duration
 
 	mu     sync.Mutex
 	tokens map[string]cachedToken
@@ -98,9 +99,9 @@ func New(config Config) *Client {
 		config.APIURL = defaultAPIURL
 	}
 	return &Client{
-		Config: config,
-		http:   &http.Client{},
-		tokens: map[string]cachedToken{},
+		Config:  config,
+		timeout: 30 * time.Second,
+		tokens:  map[string]cachedToken{},
 	}
 }
 
@@ -113,6 +114,33 @@ func (c *Client) Configured() bool {
 		strings.TrimSpace(c.Config.ClientSecret) != ""
 }
 
+func ValidateConfig(config Config) error {
+	appID := strings.TrimSpace(config.AppID)
+	if id, err := strconv.ParseInt(appID, 10, 64); err != nil || id <= 0 {
+		return fmt.Errorf("App ID 必须是 GitHub 提供的数字 ID")
+	}
+	slug := strings.TrimSpace(config.Slug)
+	if !appSlugPattern.MatchString(slug) {
+		return fmt.Errorf("App slug 只能包含小写字母、数字和连字符，且不能以连字符开头或结尾")
+	}
+	if strings.TrimSpace(config.PrivateKey) == "" {
+		return fmt.Errorf("请填写 GitHub App 私钥")
+	}
+	if _, err := New(config).privateKey(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(config.ClientID) == "" {
+		return fmt.Errorf("请填写 Client ID")
+	}
+	if strings.TrimSpace(config.ClientSecret) == "" {
+		return fmt.Errorf("请填写 Client Secret")
+	}
+	if strings.TrimSpace(config.WebhookSecret) == "" {
+		return fmt.Errorf("请填写 Webhook Secret")
+	}
+	return nil
+}
+
 func (c *Client) Slug() string {
 	return strings.TrimSpace(c.Config.Slug)
 }
@@ -122,78 +150,59 @@ func (c *Client) API(ctx context.Context, token, method, path string, body any, 
 	if !strings.HasPrefix(path, "http://") && !strings.HasPrefix(path, "https://") {
 		endpoint = strings.TrimRight(c.Config.APIURL, "/") + path
 	}
-	if len(query) > 0 {
-		parsed, err := url.Parse(endpoint)
-		if err != nil {
-			return nil, err
-		}
-		values := parsed.Query()
-		for key, value := range query {
-			if value != "" {
-				values.Set(key, value)
-			}
-		}
-		parsed.RawQuery = values.Encode()
-		endpoint = parsed.String()
-	}
-	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return nil, err
-		}
-		reader = bytes.NewReader(encoded)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", userAgent)
 	if token == "app" {
-		jwt, err := c.appJWT()
+		jwt, err := c.appJWT(ctx)
 		if err != nil {
 			return nil, err
 		}
 		token = jwt
 	}
+	request := httpclient.Accept("application/vnd.github+json").
+		Header("X-GitHub-Api-Version", "2022-11-28").
+		UserAgent(userAgent).
+		Timeout(c.timeout)
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		request = request.Token(token)
 	}
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		request = request.JSON(body)
 	}
-	response, err := c.http.Do(req)
+	if len(query) > 0 {
+		values := url.Values{}
+		for key, value := range query {
+			if value != "" {
+				values.Set(key, value)
+			}
+		}
+		request = request.Query(values)
+	}
+	response, err := request.Send(ctx, method, endpoint)
 	if err != nil {
 		return nil, err
 	}
-	defer response.Body.Close()
-	payload, err := io.ReadAll(io.LimitReader(response.Body, 20*1024*1024))
-	if err != nil {
-		return nil, err
-	}
-	if response.StatusCode == http.StatusNoContent {
+	if response.Status == http.StatusNoContent {
 		return nil, nil
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+	if !response.Successful() {
 		var failure struct {
 			Message string `json:"message"`
 		}
-		_ = json.Unmarshal(payload, &failure)
+		failure, _ = response.JSON[struct {
+			Message string `json:"message"`
+		}]()
 		if failure.Message == "" {
-			failure.Message = response.Status
+			failure.Message = http.StatusText(response.Status)
 		}
-		return nil, &APIError{Status: response.StatusCode, Message: failure.Message}
+		return nil, &APIError{Status: response.Status, Message: failure.Message}
 	}
-	return payload, nil
+	return response.Body, nil
 }
 
 func (c *Client) InstallationToken(ctx context.Context, installationID, repo string, permissions Permissions) (string, error) {
 	permissionJSON, _ := json.Marshal(permissions)
 	key := installationID + "|" + repo + "|" + string(permissionJSON)
 	c.mu.Lock()
-	if cached, ok := c.tokens[key]; ok && time.Until(cached.expires) > 5*time.Minute {
+	if cached, ok := c.tokens[key]; ok && cached.expires.Sub(date.Now(ctx)) > 5*time.Minute {
 		c.mu.Unlock()
 		return cached.value, nil
 	}
@@ -263,27 +272,27 @@ func (c *Client) InstallationRepos(ctx context.Context, installationID string) (
 }
 
 func (c *Client) UserToken(ctx context.Context, code string) (string, error) {
-	body, _ := json.Marshal(map[string]string{
+	response, err := httpclient.JSON(map[string]string{
 		"client_id": c.Config.ClientID, "client_secret": c.Config.ClientSecret, "code": code,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://github.com/login/oauth/access_token", bytes.NewReader(body))
+	}).AcceptJSON().UserAgent(userAgent).Timeout(c.timeout).
+		Post(ctx, "https://github.com/login/oauth/access_token")
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-	response, err := c.http.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer response.Body.Close()
 	var result struct {
 		AccessToken      string `json:"access_token"`
 		Error            string `json:"error"`
 		ErrorDescription string `json:"error_description"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+	result, err = response.JSON[struct {
+		AccessToken      string `json:"access_token"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}]()
+	if err != nil {
+		if !response.Successful() {
+			return "", &APIError{Status: response.Status, Message: response.Text()}
+		}
 		return "", err
 	}
 	if result.AccessToken == "" {
@@ -307,12 +316,12 @@ func (c *Client) UserInstallations(ctx context.Context, userToken string) ([]Ins
 	return result.Installations, err
 }
 
-func (c *Client) appJWT() (string, error) {
+func (c *Client) appJWT(ctx context.Context) (string, error) {
 	key, err := c.privateKey()
 	if err != nil {
 		return "", err
 	}
-	now := time.Now().Unix()
+	now := date.Now(ctx).Unix()
 	header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
 	payload, _ := json.Marshal(map[string]any{"iat": now - 60, "exp": now + 9*60, "iss": c.Config.AppID})
 	unsigned := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
@@ -338,7 +347,7 @@ func (c *Client) privateKey() (*rsa.PrivateKey, error) {
 	}
 	block, _ := pem.Decode([]byte(raw))
 	if block == nil {
-		return nil, fmt.Errorf("GITHUB_APP_PRIVATE_KEY 不是有效的 PEM")
+		return nil, fmt.Errorf("GitHub App 私钥不是有效的 PEM")
 	}
 	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
 		return key, nil
@@ -368,6 +377,7 @@ func ValidWebhookSignature(secret string, payload []byte, signature string) bool
 }
 
 var repoPattern = regexp.MustCompile(`^([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100})$`)
+var appSlugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
 
 func ParseRepo(value string) (owner, name, full string, ok bool) {
 	value = strings.TrimSpace(value)

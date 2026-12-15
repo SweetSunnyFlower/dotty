@@ -2,13 +2,14 @@ package actions
 
 import (
 	"context"
-	"fmt"
 	"net/http"
-	"strings"
-	"time"
 
 	"github.com/google/uuid"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+
+	"app/models"
 )
 
 type ApprovalCall struct {
@@ -56,144 +57,68 @@ func WaitForApproval(ctx context.Context, chat *AgentContext, tc ToolContext, re
 	if request.PR != nil {
 		preview["pr"] = request.PR
 	}
-	token := uuid.NewString()
-	var itemID string
+
+	token := waitpointToken(ctx, tc)
+	itemID := ""
+	created := false
+	alreadyDecided := false
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
-		created, err := db.SelectOne[string](txCtx,
-			`insert into inbox_items (
-			   workspace_id, bot_id, task_id, run_id, kind, action, tool_key,
-			   title, preview, input, waitpoint_token_id
-			 ) values (
-			   cast(? as uuid), cast(? as uuid), cast(? as uuid), cast(? as uuid),
-			   'approval', cast(? as inbox_action), ?, ?, cast(? as jsonb), cast(? as jsonb), ?
-			 ) returning id::text`,
-			chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID, tc.RunID,
-			request.Action, truncateRunes(request.Tool, 120), truncateRunes(title, 200),
-			db.NewJSON(preview), db.NewJSON(request.Args), token,
-		)
+		candidateID := uuid.NewString()
+		inserted, err := db.Table("inbox_items").InsertOrIgnore(txCtx, db.Values{
+			"id": candidateID, "workspace_id": chat.Bot.WorkspaceID, "bot_id": chat.Bot.ID,
+			"task_id": tc.TaskID, "run_id": tc.RunID, "kind": "approval", "action": request.Action,
+			"tool_key": truncateRunes(request.Tool, 120), "title": truncateRunes(title, 200),
+			"preview": db.NewJSON(preview), "input": db.NewJSON(request.Args), "waitpoint_token_id": token,
+		})
 		if err != nil {
 			return err
 		}
-		itemID = created
-		if _, err := db.Exec(txCtx,
-			`update tasks set status = 'waiting_on_me' where id = cast(? as uuid)`,
-			tc.TaskID,
-		); err != nil {
+		if inserted > 0 {
+			itemID = candidateID
+			created = true
+		} else {
+			existing, err := model.Query[models.InboxItem]().
+				WhereEq("waitpoint_token_id", token).
+				First(txCtx)
+			if err != nil {
+				return err
+			}
+			itemID = existing.ID
+			alreadyDecided = existing.Status != "pending"
+			if alreadyDecided {
+				return nil
+			}
+		}
+
+		if _, err := model.Query[models.Task]().WhereEq("id", tc.TaskID).Update(txCtx, db.Values{"status": "waiting_on_me"}); err != nil {
 			return err
 		}
-		if _, err := db.Exec(txCtx,
-			`update runs set status = 'waiting' where id = cast(? as uuid)`,
-			tc.RunID,
-		); err != nil {
+		if _, err := model.Query[models.Run]().WhereEq("id", tc.RunID).Update(txCtx, db.Values{"status": "waiting"}); err != nil {
 			return err
 		}
-		if _, err := db.Exec(txCtx,
-			`update bots set status = 'waiting', status_detail = ?, last_active_at = now()
-			 where id = cast(? as uuid)`,
-			truncateRunes("等待你批准："+title, 280), chat.Bot.ID,
-		); err != nil {
+		if _, err := model.Query[models.Bot]().WhereEq("id", chat.Bot.ID).Update(txCtx, db.Values{
+			"status": "waiting", "status_detail": truncateRunes("等待你批准："+title, 280), "last_active_at": date.Now(txCtx),
+		}); err != nil {
 			return err
 		}
-		_, err = db.Exec(txCtx,
-			`insert into activity (workspace_id, bot_id, task_id, type, summary)
-			 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), 'inbox_requested', ?)`,
-			chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID,
-			truncateRunes("等待你批准："+title, 500),
-		)
+		if !created {
+			return nil
+		}
+		err = model.Create(txCtx, &models.Activity{
+			WorkspaceID: chat.Bot.WorkspaceID, BotID: &chat.Bot.ID, TaskID: &tc.TaskID,
+			Type: "inbox_requested", Summary: truncateRunes("等待你批准："+title, 500),
+		})
 		return err
 	})
 	if err != nil {
 		return ApprovalDecision{}, err
 	}
-	NotifyInboxItemAsync(ctx, itemID)
-
-	status := "pending"
-	var input, edited, answer any
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	deadline := time.NewTimer(72 * time.Hour)
-	defer deadline.Stop()
-
-	for {
-		rows, err := db.Select[struct {
-			Status string                   `db:"status"`
-			Input  *db.JSON[map[string]any] `db:"input"`
-			Edited *db.JSON[map[string]any] `db:"edited_payload"`
-			Answer *string                  `db:"answer"`
-		}](ctx,
-			`select status::text, input, edited_payload, answer
-			 from inbox_items where id = cast(? as uuid)`,
-			itemID,
-		)
-		if err != nil {
-			return ApprovalDecision{}, err
-		}
-		if len(rows) > 0 {
-			status = rows[0].Status
-			if rows[0].Input != nil {
-				input = rows[0].Input.V
-			}
-			if rows[0].Edited != nil {
-				edited = rows[0].Edited.V
-			}
-			if rows[0].Answer != nil {
-				answer = *rows[0].Answer
-			}
-			if status != "pending" {
-				break
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ApprovalDecision{}, ctx.Err()
-		case <-deadline.C:
-			_, _ = db.Exec(ctx,
-				`update inbox_items set status = 'expired' where id = cast(? as uuid) and status = 'pending'`,
-				itemID,
-			)
-			status = "expired"
-			goto decided
-		case <-ticker.C:
-		}
+	botID := chat.Bot.ID
+	BroadcastWorkspaceChange(ctx, chat.Bot.WorkspaceID, "inbox_items", "created", &botID, &tc.TaskID)
+	if created {
+		NotifyInboxItemAsync(ctx, itemID)
 	}
-
-decided:
-	_, _ = db.Exec(ctx, `update tasks set status = 'doing' where id = cast(? as uuid)`, tc.TaskID)
-	_, _ = db.Exec(ctx, `update runs set status = 'running' where id = cast(? as uuid)`, tc.RunID)
-	_, _ = db.Exec(ctx,
-		`update bots set status = 'working', status_detail = ?, last_active_at = now()
-		 where id = cast(? as uuid)`,
-		truncateRunes("正在处理“"+tc.TaskTitle+"”", 280), chat.Bot.ID,
-	)
-
-	if status == "approved" {
-		_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID, "inbox_approved",
-			"已获得你对“"+title+"”的批准")
-		args, _ := edited.(map[string]any)
-		if args == nil {
-			args, _ = input.(map[string]any)
-		}
-		if args == nil {
-			args = request.Args
-		}
-		return ApprovalDecision{Approved: true, Args: args}, nil
+	return ApprovalDecision{}, &agentSuspendedError{
+		ItemID: itemID, Kind: "approval", AlreadyDecided: alreadyDecided,
 	}
-	if status == "expired" {
-		_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID, "inbox_expired",
-			"“"+title+"”等待超时，未收到你的答复")
-		return ApprovalDecision{
-			Approved: false,
-			Reason:   "用户在 72 小时内没有答复，因此没有执行这个操作。不要重试，请在报告中说明。",
-		}, nil
-	}
-	_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID, "inbox_rejected",
-		"用户拒绝执行“"+title+"”")
-	note := ""
-	if text, ok := answer.(string); ok && strings.TrimSpace(text) != "" {
-		note = " 用户备注：" + text
-	}
-	return ApprovalDecision{
-		Approved: false,
-		Reason:   fmt.Sprintf("用户拒绝了这个操作，因此没有执行。不要重试或绕过，请在报告中说明。%s", note),
-	}, nil
 }

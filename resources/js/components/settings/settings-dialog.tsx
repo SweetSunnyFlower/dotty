@@ -1,6 +1,6 @@
 'use client';
 
-import { Activity, useEffect, useRef, useState } from 'react';
+import { Activity, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Building2, GitBranch, MessagesSquare, X } from 'lucide-react';
 import { useOffice } from '@/components/office/office-provider';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -16,12 +16,25 @@ const TABS: Array<{ id: Tab; label: string; icon: typeof Building2 }> = [
     { id: 'channels', label: '渠道', icon: MessagesSquare },
 ];
 
+function useMediaQuery(query: string) {
+    return useSyncExternalStore(
+        (onChange) => {
+            const media = window.matchMedia(query);
+            media.addEventListener('change', onChange);
+            return () => media.removeEventListener('change', onChange);
+        },
+        () => window.matchMedia(query).matches,
+        () => true,
+    );
+}
+
 export function SettingsDialog() {
     const { settingsTab, closeSettings, canEdit, snapshot } = useOffice();
     const open = settingsTab !== null && canEdit;
     const [everOpened, setEverOpened] = useState(false);
     const [tab, setTab] = useState<Tab>('workspace');
     const panelRef = useRef<HTMLDivElement>(null);
+    const desktop = useMediaQuery('(min-width: 640px)');
 
     if (open && !everOpened) setEverOpened(true);
     if (settingsTab && settingsTab !== 'connectors' && settingsTab !== tab && settingsTab !== 'workspace')
@@ -57,7 +70,7 @@ export function SettingsDialog() {
                     className="animate-in fade-in zoom-in-95 relative flex w-full max-w-[880px] flex-col overflow-hidden rounded-[18px] border-2 border-ink bg-panel text-ink shadow-[0_5px_0_0_var(--lip)] duration-150 outline-none"
                     style={{ height: 'min(680px, calc(100dvh - 24px))', maxHeight: 'calc(100dvh - 24px)' }}
                 >
-                    <header className="flex shrink-0 items-start justify-between gap-3 border-b border-hairline px-6 pt-5 pb-4">
+                    <header className="flex shrink-0 items-start justify-between gap-3 border-b border-hairline px-4 pt-4 pb-3 sm:px-6 sm:pt-5 sm:pb-4">
                         <div>
                             <p className="font-mono text-[12px] text-ink-muted">工作空间设置</p>
                             <h2 id="settings-title" className="text-[22px] leading-tight font-extrabold">
@@ -75,20 +88,28 @@ export function SettingsDialog() {
                     </header>
 
                     <Tabs
-                        orientation="vertical"
+                        orientation={desktop ? 'vertical' : 'horizontal'}
                         value={tab}
                         onValueChange={(value) => setTab(value as Tab)}
-                        className="min-h-0 flex-1 flex-row gap-0 overflow-hidden"
+                        className="min-h-0 flex-1 gap-0 overflow-hidden"
                     >
                         <TabsList
                             variant="line"
-                            className="w-48 shrink-0 flex-col items-stretch justify-start gap-1 self-stretch rounded-none border-r border-hairline p-3 group-data-vertical/tabs:h-auto"
+                            className={
+                                desktop
+                                    ? 'w-48 shrink-0 flex-col items-stretch justify-start gap-1 self-stretch rounded-none border-r border-hairline p-3 group-data-vertical/tabs:h-auto'
+                                    : 'w-full shrink-0 flex-row justify-start gap-1 overflow-x-auto rounded-none border-b border-hairline px-2 py-1 group-data-horizontal/tabs:h-auto'
+                            }
                         >
                             {TABS.map(({ id, label, icon: Icon }) => (
                                 <TabsTrigger
                                     key={id}
                                     value={id}
-                                    className="h-9 flex-none justify-start gap-2 rounded-[10px] px-3 text-[14px] font-semibold text-ink/75 after:hidden data-active:bg-honey data-active:text-ink"
+                                    className={
+                                        desktop
+                                            ? 'h-9 flex-none justify-start gap-2 rounded-[10px] px-3 text-[14px] font-semibold text-ink/75 after:hidden data-active:bg-honey data-active:text-ink'
+                                            : 'h-9 flex-1 justify-center gap-1.5 rounded-[10px] px-2 text-[13.5px] font-semibold text-ink/75 after:hidden data-active:bg-honey data-active:text-ink'
+                                    }
                                 >
                                     <Icon className="size-4" /> {label}
                                 </TabsTrigger>
@@ -99,7 +120,8 @@ export function SettingsDialog() {
                                 <div>
                                     <h3 className="text-[17px] font-extrabold">GitHub App</h3>
                                     <p className="mt-1 text-[13px] text-ink/75">
-                                        连接后可读取仓库、Issue 和 Pull Request，并让工程 Bot 创建草稿 PR。
+                                        在下方填写并保存 GitHub App 参数，然后连接安装、选择仓库，即可让 Bot
+                                        读取仓库并创建草稿 PR。
                                     </p>
                                 </div>
                                 <ul className="grid gap-2">

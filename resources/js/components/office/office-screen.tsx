@@ -12,7 +12,6 @@ import { BoardDialog } from '@/components/boards/board-dialog';
 import { BoardToggleButton } from '@/components/boards/board-toggle-button';
 import { SettingsDialog } from '@/components/settings/settings-dialog';
 import { toast } from 'sonner';
-import { useQueryClient } from '@tanstack/react-query';
 import { RealtimeSync } from './realtime-sync';
 import { PanelBoundary } from '@/components/errors/panel-boundary';
 import { LoadingLabel, Skeleton } from '@/components/ui/skeleton';
@@ -31,15 +30,12 @@ export function OfficeScreen({ snapshot }: { snapshot: OfficeSnapshot }) {
 
 function OfficeLayout() {
     const { snapshot, revealSection, canEdit, openEditor, openReply, openSettings } = useOffice();
-    const queryClient = useQueryClient();
 
-    // Back from "Add to Slack": reopen Channels, confirm, and tidy the URL.
+    // Deep link to settings channels, then tidy the URL.
     useEffect(() => {
         const q = new URLSearchParams(window.location.search);
         if (q.get('settings') !== 'channels') return;
-        const slack = q.get('slack');
         q.delete('settings');
-        q.delete('slack');
         const search = q.toString();
         window.history.replaceState(
             window.history.state,
@@ -47,19 +43,8 @@ function OfficeLayout() {
             `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`,
         );
         if (!canEdit) return;
-        void queryClient.invalidateQueries({ queryKey: ['channels'] });
         openSettings('channels');
-        if (slack === 'connected')
-            toast.success('Slack 已连接', { description: 'Dotty 已向你的 Slack 发送私信，可以直接在那里聊天。' });
-        else if (slack === 'cancelled') toast('已取消 Slack 安装');
-        else if (slack)
-            toast.error('连接 Slack 失败', {
-                description:
-                    slack === 'no-public-url'
-                        ? '请设置 CHAT_PUBLIC_URL（本地可使用 ngrok 地址）并重启服务。'
-                        : '请前往“设置 → 渠道”重试。',
-            });
-    }, [canEdit, openSettings, queryClient]);
+    }, [canEdit, openSettings]);
 
     // Back from Composio's Connect Link: reopen Connectors, confirm, and tidy the URL.
     useEffect(() => {
@@ -80,10 +65,6 @@ function OfficeLayout() {
             `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`,
         );
         if (!canEdit) return;
-        // A connection just changed on Composio's side: drop the cached connectors list.
-        void queryClient.invalidateQueries({ queryKey: ['connectors'] });
-        void queryClient.invalidateQueries({ queryKey: ['github'] });
-        void queryClient.invalidateQueries({ queryKey: ['connected-apps'] });
         openSettings('connectors');
         if (github === 'connected')
             toast.success('GitHub 已连接', {
@@ -97,7 +78,7 @@ function OfficeLayout() {
         if (connected && status !== 'failed')
             toast.success(`${connected} 已连接`, { description: '你的 Bot 现在可以从中读取内容。' });
         else if (connected) toast.error(`连接 ${connected} 失败`, { description: '请前往“设置 → 连接器”重试。' });
-    }, [canEdit, openSettings, queryClient]);
+    }, [canEdit, openSettings]);
 
     // Deep links from the Boards page: #waiting, #routines, #add-bot.
     useEffect(() => {

@@ -4,8 +4,16 @@
 
 {$DOMAIN} {
   encode zstd gzip
-  reverse_proxy 127.0.0.1:8000 {
-    flush_interval -1
+
+  @reverb path /app/* /apps/*
+  handle @reverb {
+    reverse_proxy 127.0.0.1:8081
+  }
+
+  handle {
+    reverse_proxy 127.0.0.1:8000 {
+      flush_interval -1
+    }
   }
 
   header {

@@ -12,6 +12,7 @@ import {
     type RefObject,
 } from 'react';
 import type { CameraControlsImpl } from '@react-three/drei';
+import { router } from '@inertiajs/react';
 import type { Vector3 } from 'three';
 import { useOfficeLife, type BotBubble } from './use-office-life';
 import { floorsTopDown } from '@/lib/office/floors';
@@ -138,58 +139,49 @@ export function OfficeProvider({
     children: ReactNode;
 }) {
     const [snapshot, setSnapshot] = useState(initialSnapshot);
-    const snapshotSignature = useRef(JSON.stringify(initialSnapshot));
     // A new server snapshot (first render, or a page refresh) — adopt it (keep UI state).
     const [source, setSource] = useState(initialSnapshot);
     if (source !== initialSnapshot) {
         setSource(initialSnapshot);
         setSnapshot(initialSnapshot);
     }
-    useEffect(() => {
-        snapshotSignature.current = JSON.stringify(initialSnapshot);
-    }, [initialSnapshot]);
-
-    /**
-     * Live data without re-rendering the page: fetch the snapshot as JSON and swap it in. Calls
-     * that arrive while one is in flight are merged into one follow-up fetch.
-     */
+    /** Refresh the Inertia snapshot prop without rebuilding the page or 3D scene. */
     const workspaceId = initialSnapshot.workspace.id;
     const liveData = workspaceId !== 'demo'; // the demo office has nothing to fetch
-    const inflight = useRef<Promise<void> | null>(null);
-    const fetchAgain = useRef(false);
     const refreshOffice = useCallback(() => {
         if (!liveData) return Promise.resolve();
-        if (inflight.current) {
-            fetchAgain.current = true;
-            return inflight.current;
-        }
-        const run = async () => {
-            do {
-                fetchAgain.current = false;
-                try {
-                    const res = await fetch(`/api/browser/v1/workspaces/${workspaceId}/office`, { cache: 'no-store' });
-                    if (res.ok) {
-                        const next = (await res.json()) as OfficeSnapshot;
-                        const signature = JSON.stringify(next);
-                        if (signature !== snapshotSignature.current) {
-                            snapshotSignature.current = signature;
-                            setSnapshot(next);
-                        }
-                    }
-                } catch {
-                    // Offline for a moment — the next event or poll catches up.
-                }
-            } while (fetchAgain.current);
-        };
-        inflight.current = run().finally(() => {
-            inflight.current = null;
+        return new Promise<void>((resolve) => {
+            const query = new URLSearchParams(window.location.search);
+            router.reload({
+                only: query.get('task') ? ['snapshot', 'taskDetail'] : ['snapshot'],
+                onFinish: () => resolve(),
+            });
         });
-        return inflight.current;
-    }, [workspaceId, liveData]);
+    }, [liveData]);
     const [editor, openEditor] = useState<Editor>(null);
     const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
-    const openSettings = useCallback((tab: SettingsTab = 'workspace') => setSettingsTab(tab), []);
-    const closeSettings = useCallback(() => setSettingsTab(null), []);
+    const openSettings = useCallback((tab: SettingsTab = 'workspace') => {
+        setSettingsTab(tab);
+        const requested = tab === 'connectors' ? 'github' : tab;
+        const query = new URLSearchParams(window.location.search);
+        query.set('settings', requested);
+        router.reload({
+            data: Object.fromEntries(query),
+            only: ['workspaceSettings', 'channels', 'github'],
+            replace: true,
+        });
+    }, []);
+    const closeSettings = useCallback(() => {
+        setSettingsTab(null);
+        const query = new URLSearchParams(window.location.search);
+        query.delete('settings');
+        const search = query.toString();
+        window.history.replaceState(
+            window.history.state,
+            '',
+            `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`,
+        );
+    }, []);
     const [pendingAsk, setPendingAsk] = useState<OfficeState['pendingAsk']>(null);
     // Open at the top of the building (the Head office), not the lobby.
     const [elevator, setElevator] = useState(() => Math.max(0, snapshot.departments.length - VISIBLE_FLOORS));

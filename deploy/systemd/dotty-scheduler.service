@@ -1,0 +1,23 @@
+[Unit]
+Description=Dotty scheduler
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dotty
+Group=dotty
+WorkingDirectory=/opt/dotty
+EnvironmentFile=/opt/dotty/.env
+Environment=APP_ENV=production
+ExecStart=/opt/dotty/app schedule:work
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=false
+ReadWritePaths=/opt/dotty/storage
+
+[Install]
+WantedBy=multi-user.target

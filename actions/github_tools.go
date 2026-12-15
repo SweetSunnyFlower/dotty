@@ -3,15 +3,17 @@ package actions
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 
-	"app/services"
+	"app/models"
 	"app/support/githubapp"
 )
 
@@ -23,6 +25,7 @@ type githubRepoAuth struct {
 	owner          string
 	name           string
 	full           string
+	client         *githubapp.Client
 }
 
 func githubTools(chat *AgentContext, tc ToolContext) []AgentTool {
@@ -88,7 +91,7 @@ func githubTools(chat *AgentContext, tc ToolContext) []AgentTool {
 				if labels := stringArg(args, "labels"); labels != "" {
 					query["labels"] = labels
 				}
-				payload, err := services.From(ctx).GitHub.API(ctx, auth.token, http.MethodGet,
+				payload, err := auth.client.API(ctx, auth.token, http.MethodGet,
 					"/repos/"+auth.owner+"/"+auth.name+"/issues", nil, query)
 				if err != nil {
 					return githubFailure(err, repo), nil
@@ -128,13 +131,13 @@ func githubTools(chat *AgentContext, tc ToolContext) []AgentTool {
 					return githubFailure(err, repo), nil
 				}
 				base := "/repos/" + auth.owner + "/" + auth.name
-				payload, err := services.From(ctx).GitHub.API(ctx, auth.token, http.MethodGet, base+"/issues/"+strconv.Itoa(number), nil, nil)
+				payload, err := auth.client.API(ctx, auth.token, http.MethodGet, base+"/issues/"+strconv.Itoa(number), nil, nil)
 				if err != nil {
 					return githubFailure(err, repo), nil
 				}
 				var issue map[string]any
 				_ = json.Unmarshal(payload, &issue)
-				commentsPayload, _ := services.From(ctx).GitHub.API(ctx, auth.token, http.MethodGet,
+				commentsPayload, _ := auth.client.API(ctx, auth.token, http.MethodGet,
 					base+"/issues/"+strconv.Itoa(number)+"/comments", nil, map[string]string{"per_page": "30"})
 				var comments []map[string]any
 				_ = json.Unmarshal(commentsPayload, &comments)
@@ -165,7 +168,7 @@ func githubTools(chat *AgentContext, tc ToolContext) []AgentTool {
 				if state == "" {
 					state = "open"
 				}
-				payload, err := services.From(ctx).GitHub.API(ctx, auth.token, http.MethodGet,
+				payload, err := auth.client.API(ctx, auth.token, http.MethodGet,
 					"/repos/"+auth.owner+"/"+auth.name+"/pulls", nil,
 					map[string]string{"state": state, "per_page": strconv.Itoa(intArg(args, "limit", 20)), "sort": "updated", "direction": "desc"})
 				if err != nil {
@@ -227,7 +230,7 @@ func githubTools(chat *AgentContext, tc ToolContext) []AgentTool {
 					return githubFailure(err, repo), nil
 				}
 				path := strings.Trim(stringArg(args, "path"), "/")
-				payload, err := services.From(ctx).GitHub.API(ctx, auth.token, http.MethodGet,
+				payload, err := auth.client.API(ctx, auth.token, http.MethodGet,
 					"/repos/"+auth.owner+"/"+auth.name+"/contents/"+path, nil, map[string]string{"ref": stringArg(args, "ref")})
 				if err != nil {
 					return githubFailure(err, repo), nil
@@ -282,24 +285,7 @@ func githubTools(chat *AgentContext, tc ToolContext) []AgentTool {
 				if !decision.Approved {
 					return map[string]any{"ok": false, "error": decision.Reason}, nil
 				}
-				final := decision.Args
-				auth, err := githubRepo(ctx, chat, stringArg(final, "repo"), githubapp.Permissions{
-					"metadata": "read", "issues": "write", "pull_requests": "write",
-				})
-				if err != nil {
-					return githubFailure(err, stringArg(final, "repo")), nil
-				}
-				payload, err := services.From(ctx).GitHub.API(ctx, auth.token, http.MethodPost,
-					"/repos/"+auth.owner+"/"+auth.name+"/issues/"+strconv.Itoa(intArg(final, "number", 0))+"/comments",
-					map[string]any{"body": stringArg(final, "body")}, nil)
-				if err != nil {
-					return githubFailure(err, auth.full), nil
-				}
-				var result struct {
-					HTMLURL string `json:"html_url"`
-				}
-				_ = json.Unmarshal(payload, &result)
-				return map[string]any{"ok": true, "url": result.HTMLURL}, nil
+				return createGitHubComment(ctx, chat, decision.Args)
 			},
 		},
 		{
@@ -348,62 +334,96 @@ func githubTools(chat *AgentContext, tc ToolContext) []AgentTool {
 				if !decision.Approved {
 					return map[string]any{"ok": false, "error": decision.Reason}, nil
 				}
-				writeAuth, err := githubRepo(ctx, chat, fmt.Sprint(preview["repo"]), githubapp.Permissions{
-					"metadata": "read", "contents": "write", "pull_requests": "write",
-				})
-				if err != nil {
-					return githubFailure(err, fmt.Sprint(preview["repo"])), nil
-				}
-				if draft, _ := preview["draft"].(bool); draft {
-					if err := markPullRequestReady(ctx, chat, writeAuth, number); err != nil {
-						return githubFailure(err, writeAuth.full), nil
-					}
-				}
-				payload, err := services.From(ctx).GitHub.API(ctx, writeAuth.token, http.MethodPut,
-					"/repos/"+writeAuth.owner+"/"+writeAuth.name+"/pulls/"+strconv.Itoa(number)+"/merge",
-					map[string]any{"merge_method": method, "sha": preview["headSha"]}, nil)
-				if err != nil {
-					var apiErr *githubapp.APIError
-					if ok := asAPIError(err, &apiErr); ok && apiErr.Status == 409 {
-						return map[string]any{"ok": false, "error": "用户批准后又出现了新提交，因此没有合并。如需合并请重新询问。"}, nil
-					}
-					return githubFailure(err, writeAuth.full), nil
-				}
-				var merged struct {
-					SHA     string `json:"sha"`
-					Merged  bool   `json:"merged"`
-					Message string `json:"message"`
-				}
-				_ = json.Unmarshal(payload, &merged)
-				if !merged.Merged {
-					return map[string]any{"ok": false, "error": merged.Message}, nil
-				}
-				_, _ = db.Exec(ctx,
-					`update code_runs set pr_state = 'merged'
-					 where workspace_id = cast(? as uuid) and repo = ? and pr_number = ?`,
-					chat.Bot.WorkspaceID, writeAuth.full, number,
-				)
-				return map[string]any{"ok": true, "merged": true, "sha": merged.SHA, "url": preview["url"]}, nil
+				return mergeGitHubPullRequest(ctx, chat, preview, decision.Args)
 			},
 		},
 	}
 }
 
+func createGitHubComment(ctx context.Context, chat *AgentContext, args map[string]any) (any, error) {
+	repo := stringArg(args, "repo")
+	auth, err := githubRepo(ctx, chat, repo, githubapp.Permissions{
+		"metadata": "read", "issues": "write", "pull_requests": "write",
+	})
+	if err != nil {
+		return githubFailure(err, repo), nil
+	}
+	payload, err := auth.client.API(ctx, auth.token, http.MethodPost,
+		"/repos/"+auth.owner+"/"+auth.name+"/issues/"+strconv.Itoa(intArg(args, "number", 0))+"/comments",
+		map[string]any{"body": stringArg(args, "body")}, nil)
+	if err != nil {
+		return githubFailure(err, auth.full), nil
+	}
+	var result struct {
+		HTMLURL string `json:"html_url"`
+	}
+	_ = json.Unmarshal(payload, &result)
+	return map[string]any{"ok": true, "url": result.HTMLURL}, nil
+}
+
+func mergeGitHubPullRequest(ctx context.Context, chat *AgentContext, preview, args map[string]any) (any, error) {
+	number := intArg(args, "number", intArg(preview, "number", 0))
+	method := stringArg(args, "method")
+	if method == "" {
+		method = "squash"
+	}
+	repo := fmt.Sprint(preview["repo"])
+	writeAuth, err := githubRepo(ctx, chat, repo, githubapp.Permissions{
+		"metadata": "read", "contents": "write", "pull_requests": "write",
+	})
+	if err != nil {
+		return githubFailure(err, repo), nil
+	}
+	if draft, _ := preview["draft"].(bool); draft {
+		if err := markPullRequestReady(ctx, writeAuth, number); err != nil {
+			return githubFailure(err, writeAuth.full), nil
+		}
+	}
+	payload, err := writeAuth.client.API(ctx, writeAuth.token, http.MethodPut,
+		"/repos/"+writeAuth.owner+"/"+writeAuth.name+"/pulls/"+strconv.Itoa(number)+"/merge",
+		map[string]any{"merge_method": method, "sha": preview["headSha"]}, nil)
+	if err != nil {
+		var apiErr *githubapp.APIError
+		if ok := asAPIError(err, &apiErr); ok && apiErr.Status == 409 {
+			return map[string]any{"ok": false, "error": "用户批准后又出现了新提交，因此没有合并。如需合并请重新询问。"}, nil
+		}
+		return githubFailure(err, writeAuth.full), nil
+	}
+	var merged struct {
+		SHA     string `json:"sha"`
+		Merged  bool   `json:"merged"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(payload, &merged)
+	if !merged.Merged {
+		return map[string]any{"ok": false, "error": merged.Message}, nil
+	}
+	_, _ = model.Query[models.CodeRun]().
+		WhereEq("workspace_id", chat.Bot.WorkspaceID).
+		WhereEq("repo", writeAuth.full).
+		WhereEq("pr_number", number).
+		Update(ctx, db.Values{"pr_state": "merged"})
+	return map[string]any{"ok": true, "merged": true, "sha": merged.SHA, "url": preview["url"]}, nil
+}
+
 func githubClient(ctx context.Context, chat *AgentContext) (*githubapp.Client, string, error) {
-	rows, err := db.Select[string](ctx,
-		`select external_id from connections
-		 where workspace_id = cast(? as uuid) and provider = 'github' and status = 'active'`,
-		chat.Bot.WorkspaceID,
-	)
+	rows, err := db.Table("connections").
+		WhereEq("workspace_id", chat.Bot.WorkspaceID).
+		WhereEq("provider", "github").
+		WhereEq("status", "active").
+		Pluck[string](ctx, "external_id")
 	if err != nil {
 		return nil, "", err
 	}
 	if len(rows) == 0 {
 		return nil, "", fmt.Errorf("GitHub 尚未连接或需要重新连接")
 	}
-	client := services.From(ctx).GitHub
-	if !client.Configured() {
-		return nil, "", fmt.Errorf("服务端尚未配置 GitHub App")
+	client, err := GitHubClient(ctx, chat.Bot.WorkspaceID)
+	if errors.Is(err, ErrGitHubAppNotConfigured) {
+		return nil, "", fmt.Errorf("尚未配置 GitHub App")
+	}
+	if err != nil {
+		return nil, "", err
 	}
 	return client, rows[0], nil
 }
@@ -422,7 +442,7 @@ func githubRepo(ctx context.Context, chat *AgentContext, repo string, permission
 		return githubRepoAuth{}, err
 	}
 	return githubRepoAuth{
-		installationID: installationID, token: token, owner: owner, name: name, full: full,
+		installationID: installationID, token: token, owner: owner, name: name, full: full, client: client,
 	}, nil
 }
 
@@ -452,7 +472,7 @@ func issueSummary(issue map[string]any) map[string]any {
 }
 
 func pullRequestPreview(ctx context.Context, auth githubRepoAuth, number int, method string) (map[string]any, error) {
-	client := services.From(ctx).GitHub
+	client := auth.client
 	base := "/repos/" + auth.owner + "/" + auth.name
 	payload, err := client.API(ctx, auth.token, http.MethodGet, base+"/pulls/"+strconv.Itoa(number), nil, nil)
 	if err != nil {
@@ -516,8 +536,8 @@ func pullRequestPreview(ctx context.Context, auth githubRepoAuth, number int, me
 	}, nil
 }
 
-func markPullRequestReady(ctx context.Context, chat *AgentContext, auth githubRepoAuth, number int) error {
-	client := services.From(ctx).GitHub
+func markPullRequestReady(ctx context.Context, auth githubRepoAuth, number int) error {
+	client := auth.client
 	payload, err := client.API(ctx, auth.token, http.MethodGet, "/repos/"+auth.owner+"/"+auth.name+"/pulls/"+strconv.Itoa(number), nil, nil)
 	if err != nil {
 		return err

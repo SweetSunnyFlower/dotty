@@ -1,3 +1,6 @@
+// Package authhash verifies password hashes preserved from the former Node.js
+// application. New passwords use go.laravel.com/hash, and legacy hashes are
+// upgraded after a successful login.
 package authhash
 
 import (

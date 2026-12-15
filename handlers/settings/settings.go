@@ -2,29 +2,28 @@ package settings
 
 import (
 	"context"
-	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+	"go.laravel.com/numeric"
+	"go.laravel.com/validation"
+	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
+	"app/actions"
+	"app/models"
+	"app/policies"
 	"app/support/api"
 	"app/support/backendauth"
 )
 
 const perRunCapCents = 200
-
-type workspaceRow struct {
-	Name                  string `db:"name"`
-	Icon                  string `db:"icon"`
-	DailySpendCapCents    int    `db:"daily_spend_cap_cents"`
-	DailyEngineeringCents int    `db:"daily_engineering_cap_cents"`
-	DailyTaskCap          int    `db:"daily_task_cap"`
-}
 
 type Settings struct {
 	Name                  string `json:"name"`
@@ -44,233 +43,173 @@ type Usage struct {
 }
 
 type UpdateInput struct {
-	Name                string  `json:"name"`
-	Icon                string  `json:"icon"`
-	DailySpendCap       float64 `json:"dailySpendCap"`
-	DailyEngineeringCap float64 `json:"dailyEngineeringCap"`
-	DailyTaskCap        int     `json:"dailyTaskCap"`
-	TimeZone            string  `json:"timezone"`
+	Name                string          `json:"name"`
+	Icon                string          `json:"icon"`
+	DailySpendCap       numeric.Decimal `json:"dailySpendCap"`
+	DailyEngineeringCap numeric.Decimal `json:"dailyEngineeringCap"`
+	DailyTaskCap        int             `json:"dailyTaskCap"`
+	TimeZone            string          `json:"timezone"`
+}
+
+func (f *UpdateInput) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Name, rule.Required, rule.Max(60)).Label("工作空间名称"),
+		rule.Field(&f.Icon, rule.Required, rule.Max(16)).Label("图标"),
+		rule.Field(&f.DailySpendCap, rule.Required, rule.Min(0), rule.Max(1000)).Label("费用上限"),
+		rule.Field(&f.DailyEngineeringCap, rule.Required, rule.Min(0), rule.Max(1000)).Label("工程上限"),
+		rule.Field(&f.DailyTaskCap, rule.Integer, rule.Between(0, 1000)).Label("任务上限"),
+		rule.Field(&f.TimeZone, rule.Required, rule.Max(64)).Label("时区"),
+	)
 }
 
 type deleteInput struct {
 	ConfirmName string `json:"confirmName"`
 }
 
+func (f *deleteInput) Rules() validation.Rules {
+	return validation.For(f, rule.Field(&f.ConfirmName, rule.Required, rule.Max(60)).Label("确认名称"))
+}
+
 func Show(r *web.Request) *web.Response {
 	workspaceID := r.PathValue("workspace")
-	workspaces, err := db.Select[workspaceRow](r,
-		`select name, icon, daily_spend_cap_cents, daily_engineering_cap_cents, daily_task_cap
-		 from workspaces
-		 where id = cast(? as uuid) and owner_id = cast(? as uuid)`,
-		workspaceID, backendauth.UserID(r),
-	)
+	settings, err := Read(r, workspaceID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "工作空间不存在。", "")
+		}
 		return web.Fail(err)
 	}
-	if len(workspaces) == 0 {
-		return api.Error(http.StatusNotFound, "工作空间不存在。")
-	}
+	return web.JSON(map[string]any{"ok": true, "settings": settings})
+}
 
-	workspace := workspaces[0]
-	timeZone, err := loadTimeZone(r, backendauth.UserID(r))
+func Read(ctx context.Context, workspaceID string) (Settings, error) {
+	workspace, err := actions.WorkspaceByID(ctx, workspaceID)
 	if err != nil {
-		return web.Fail(err)
+		return Settings{}, err
 	}
-	since := date.Now(r).UTC().Truncate(24 * time.Hour)
-
-	spent, err := db.SelectOne[float64](r,
-		`select coalesce(sum(cost_cents), 0)::float8 from runs
-		 where workspace_id = cast(? as uuid) and created_at >= ?`,
-		workspaceID, since,
-	)
+	if err := auth.Authorize(ctx, policies.ViewWorkspace(workspace)); err != nil {
+		return Settings{}, err
+	}
+	usage, err := actions.DailyUsageForWorkspace(ctx, workspaceID, date.Now(ctx))
 	if err != nil {
-		return web.Fail(err)
+		return Settings{}, err
 	}
-	engineering, err := db.SelectOne[float64](r,
-		`select coalesce(sum(cost_cents), 0)::float8 from code_runs
-		 where workspace_id = cast(? as uuid) and created_at >= ?`,
-		workspaceID, since,
-	)
-	if err != nil {
-		return web.Fail(err)
-	}
-	tasks, err := db.SelectOne[int](r,
-		`select count(*)::int from tasks
-		 where workspace_id = cast(? as uuid) and created_at >= ?`,
-		workspaceID, since,
-	)
-	if err != nil {
-		return web.Fail(err)
-	}
-
-	return web.JSON(map[string]any{
-		"ok": true,
-		"settings": Settings{
-			Name:                  workspace.Name,
-			Icon:                  workspace.Icon,
-			DailySpendCapCents:    workspace.DailySpendCapCents,
-			DailyEngineeringCents: workspace.DailyEngineeringCents,
-			PerRunCapCents:        perRunCapCents,
-			DailyTaskCap:          workspace.DailyTaskCap,
-			TimeZone:              timeZone,
-			Today: Usage{
-				SpentCents:       spent,
-				EngineeringCents: engineering,
-				Tasks:            tasks,
-			},
+	return Settings{
+		Name:                  workspace.Name,
+		Icon:                  workspace.Icon,
+		DailySpendCapCents:    workspace.DailySpendCapCents,
+		DailyEngineeringCents: workspace.DailyEngineeringCapCents,
+		PerRunCapCents:        perRunCapCents,
+		DailyTaskCap:          workspace.DailyTaskCap,
+		TimeZone:              usage.TimeZone,
+		Today: Usage{
+			SpentCents:       usage.SpentCents,
+			EngineeringCents: usage.EngineeringCents,
+			Tasks:            usage.Tasks,
 		},
-	})
+	}, nil
 }
 
 func Update(r *web.Request) *web.Response {
-	var input UpdateInput
-	if err := r.BindInto(&input); err != nil {
+	input, err := r.Validate[UpdateInput]()
+	if err != nil {
 		return web.Fail(err)
 	}
 	input.Name = strings.TrimSpace(input.Name)
 	input.Icon = strings.TrimSpace(input.Icon)
 	input.TimeZone = strings.TrimSpace(input.TimeZone)
-	if message := validate(input); message != "" {
-		return api.Error(http.StatusUnprocessableEntity, message)
-	}
 	if _, err := time.LoadLocation(input.TimeZone); err != nil {
-		return api.Error(http.StatusUnprocessableEntity, "请从列表中选择有效时区")
+		return api.RequestError(r, http.StatusUnprocessableEntity, "请从列表中选择有效时区", "timezone")
 	}
 
 	workspaceID := r.PathValue("workspace")
-	err := db.Transaction(r, func(ctx context.Context) error {
-		result, err := db.Exec(ctx,
-			`update workspaces
-			 set name = ?, icon = ?, daily_spend_cap_cents = ?,
-			     daily_engineering_cap_cents = ?, daily_task_cap = ?
-			 where id = cast(? as uuid) and owner_id = cast(? as uuid)`,
-			input.Name,
-			input.Icon,
-			int(math.Round(input.DailySpendCap*100)),
-			int(math.Round(input.DailyEngineeringCap*100)),
-			input.DailyTaskCap,
-			workspaceID,
-			backendauth.UserID(ctx),
-		)
-		if err != nil {
-			return err
-		}
-		updated, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if updated == 0 {
-			return &apiError{status: http.StatusNotFound, message: "工作空间不存在。"}
-		}
-		_, err = db.Exec(ctx,
-			`insert into profiles (user_id, timezone)
-			 values (cast(? as uuid), ?)
-			 on conflict (user_id) do update set timezone = excluded.timezone`,
-			backendauth.UserID(ctx), input.TimeZone,
-		)
-		return err
-	})
+	workspace, err := actions.WorkspaceByID(r, workspaceID)
 	if err != nil {
-		if typed, ok := err.(*apiError); ok {
-			return api.Error(typed.status, typed.message)
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "工作空间不存在。", "")
 		}
 		return web.Fail(err)
 	}
-	return api.OK()
+	if err := auth.Authorize(r, policies.ManageWorkspace(workspace)); err != nil {
+		return web.Fail(err)
+	}
+	err = db.Transaction(r, func(ctx context.Context) error {
+		if err := model.Update(ctx, workspace, db.Values{
+			"name":                        input.Name,
+			"icon":                        input.Icon,
+			"daily_spend_cap_cents":       decimalCents(input.DailySpendCap),
+			"daily_engineering_cap_cents": decimalCents(input.DailyEngineeringCap),
+			"daily_task_cap":              input.DailyTaskCap,
+		}); err != nil {
+			return err
+		}
+		_, err = db.Table("profiles").Upsert(ctx, []db.Values{{
+			"user_id": backendauth.UserID(ctx), "timezone": input.TimeZone,
+		}}, []string{"user_id"}, []string{"timezone"})
+		return err
+	})
+	if err != nil {
+		return web.Fail(err)
+	}
+	actions.BroadcastWorkspaceChange(r, workspaceID, "workspaces", "updated", nil, nil)
+	return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
+}
+
+func decimalCents(value numeric.Decimal) int {
+	cents, _ := strconv.Atoi(value.Mul(numeric.FromInt(100)).Round(0).String())
+	return cents
 }
 
 func Destroy(r *web.Request) *web.Response {
-	var input deleteInput
-	if err := r.BindInto(&input); err != nil {
-		return web.Fail(err)
-	}
-	workspaceID := r.PathValue("workspace")
-	names, err := db.Select[string](r,
-		`select name from workspaces
-		 where id = cast(? as uuid) and owner_id = cast(? as uuid)`,
-		workspaceID, backendauth.UserID(r),
-	)
+	input, err := r.Validate[deleteInput]()
 	if err != nil {
 		return web.Fail(err)
 	}
-	if len(names) == 0 {
-		return api.Error(http.StatusNotFound, "工作空间不存在。")
+	workspaceID := r.PathValue("workspace")
+	workspace, err := actions.WorkspaceByID(r, workspaceID)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "工作空间不存在。", "")
+		}
+		return web.Fail(err)
 	}
-	if strings.TrimSpace(input.ConfirmName) != names[0] {
-		return api.Error(http.StatusUnprocessableEntity, "请准确输入工作空间名称后再删除。")
+	if err := auth.Authorize(r, policies.DeleteWorkspace(workspace)); err != nil {
+		return web.Fail(err)
+	}
+	if strings.TrimSpace(input.ConfirmName) != workspace.Name {
+		return api.RequestError(r, http.StatusUnprocessableEntity, "请准确输入工作空间名称后再删除。", "confirmName")
 	}
 	err = db.Transaction(r, func(ctx context.Context) error {
-		workspaceTables := []string{
-			"code_runs",
-			"inbox_items",
-			"activity",
-			"runs",
-			"messages",
-			"bot_notes",
-			"watches",
-			"routines",
-			"tasks",
-			"bots",
-			"departments",
+		// Bots and departments are removed by the workspaces cascade after rows that
+		// reference them are gone; deleting the Head bot manually would trip its guard.
+		deletes := []func() error{
+			func() error { return deleteWorkspaceRows[models.CodeRun](ctx, workspaceID) },
+			func() error { return deleteWorkspaceRows[models.InboxItem](ctx, workspaceID) },
+			func() error { return deleteWorkspaceRows[models.Activity](ctx, workspaceID) },
+			func() error { return deleteWorkspaceRows[models.Run](ctx, workspaceID) },
+			func() error { return deleteWorkspaceRows[models.Message](ctx, workspaceID) },
+			func() error { return deleteWorkspaceRows[models.BotNote](ctx, workspaceID) },
+			func() error { return deleteWorkspaceRows[models.Watch](ctx, workspaceID) },
+			func() error { return deleteWorkspaceRows[models.Routine](ctx, workspaceID) },
+			func() error { return deleteWorkspaceRows[models.Task](ctx, workspaceID) },
 		}
-		for _, table := range workspaceTables {
-			if _, err := db.Exec(ctx,
-				`delete from `+table+` where workspace_id = cast(? as uuid)`,
-				workspaceID,
-			); err != nil {
+		for _, deleteRows := range deletes {
+			if err := deleteRows(); err != nil {
 				return err
 			}
 		}
-		_, err := db.Exec(ctx,
-			`delete from workspaces where id = cast(? as uuid) and owner_id = cast(? as uuid)`,
-			workspaceID, backendauth.UserID(ctx),
-		)
-		return err
+		if err := model.Delete(ctx, workspace); err != nil {
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		return web.Fail(err)
 	}
-	return api.OK()
+	return api.RequestSuccess(r, map[string]any{"ok": true}, "", "/workspace")
 }
 
-func validate(input UpdateInput) string {
-	if input.Name == "" || utf8.RuneCountInString(input.Name) > 60 {
-		return "请填写工作空间名称，最多 60 个字符"
-	}
-	if input.Icon == "" || utf8.RuneCountInString(input.Icon) > 16 {
-		return "请选择图标"
-	}
-	if input.DailySpendCap < 0 || input.DailySpendCap > 1000 {
-		return "预算不能为负数，每天最多 $1,000"
-	}
-	if input.DailyEngineeringCap < 0 || input.DailyEngineeringCap > 1000 {
-		return "工程预算不能为负数，每天最多 $1,000"
-	}
-	if input.DailyTaskCap < 0 || input.DailyTaskCap > 1000 {
-		return "每日任务数必须在 0 到 1,000 之间"
-	}
-	return ""
-}
-
-func loadTimeZone(ctx context.Context, userID string) (string, error) {
-	values, err := db.Select[string](ctx,
-		`select timezone from profiles where user_id = cast(? as uuid)`,
-		userID,
-	)
-	if err != nil {
-		return "", err
-	}
-	if len(values) == 0 || values[0] == "" {
-		return "UTC", nil
-	}
-	return values[0], nil
-}
-
-type apiError struct {
-	status  int
-	message string
-}
-
-func (e *apiError) Error() string {
-	return e.message
+func deleteWorkspaceRows[T any](ctx context.Context, workspaceID string) error {
+	_, err := model.Query[T]().WhereEq("workspace_id", workspaceID).Delete(ctx)
+	return err
 }

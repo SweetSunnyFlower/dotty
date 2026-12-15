@@ -1,4 +1,4 @@
-import { Head } from '@inertiajs/react';
+import { Head, Link } from '@inertiajs/react';
 import { LoginCard } from '@/components/auth/login-card';
 
 export default function Login({
@@ -17,9 +17,9 @@ export default function Login({
             <Head title="登录" />
             <main className="lawn-bg relative grid min-h-dvh place-items-center overflow-hidden px-4 py-10">
                 <GardenDecor />
-                <a href="/" className="fn-sticker absolute top-4 left-4 h-10 text-[14px]">
+                <Link href="/" className="fn-sticker absolute top-4 left-4 h-10 text-[14px]">
                     ← Dotty
-                </a>
+                </Link>
                 <LoginCard next={next} error={error} envReady={envReady} signupReady={signupReady} />
             </main>
         </>

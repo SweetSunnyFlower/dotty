@@ -1,8 +1,8 @@
 'use client';
 
-import { useState, useTransition } from 'react';
+import { useState } from 'react';
+import { router } from '@inertiajs/react';
 import { toast } from 'sonner';
-import { setRoutineEnabled } from '@/app/(routes)/workspace/routine-actions';
 import { useOffice } from '@/components/office/office-provider';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
@@ -27,9 +27,9 @@ export function RoutineItem({
     showBot?: boolean;
     className?: string;
 }) {
-    const { botById, canEdit, openEditor, refreshOffice } = useOffice();
+    const { snapshot, botById, canEdit, openEditor } = useOffice();
     const [on, setOn] = useState(routine.enabled);
-    const [pending, startTransition] = useTransition();
+    const [pending, setPending] = useState(false);
 
     // Follow the saved value when fresh office data arrives (e.g. edited in the dialog).
     const [seen, setSeen] = useState(routine.enabled);
@@ -42,14 +42,23 @@ export function RoutineItem({
     const toggle = (checked: boolean) => {
         setOn(checked);
         if (!canEdit) return; // demo office: local only
-        startTransition(async () => {
-            const res = await setRoutineEnabled(routine.id, checked);
-            if (!res.ok) {
-                setOn(!checked);
-                toast.error(`无法${checked ? '启用' : '停用'} ${routine.name}`, { description: res.error });
-            }
-            void refreshOffice();
-        });
+        setPending(true);
+        router.patch(
+            `/workspace/${snapshot.workspace.id}/routines/${routine.id}/enabled`,
+            { enabled: checked },
+            {
+                preserveState: true,
+                preserveScroll: true,
+                onError: (errors) => {
+                    const first = Object.values(errors)[0];
+                    setOn(!checked);
+                    toast.error(`无法${checked ? '启用' : '停用'} ${routine.name}`, {
+                        description: first ? String(first) : '请稍后重试。',
+                    });
+                },
+                onFinish: () => setPending(false),
+            },
+        );
     };
 
     return (

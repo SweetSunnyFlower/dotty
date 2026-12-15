@@ -2,7 +2,6 @@ package actions
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -14,10 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"go.laravel.com/httpclient"
+	"go.laravel.com/mail"
 	"golang.org/x/net/html"
 
 	"app/services"
-	"app/support/mailer"
 )
 
 type searchResult struct {
@@ -45,30 +45,26 @@ func searchWeb(ctx context.Context, query string, limit int) (any, error) {
 	if engines := strings.TrimSpace(services.From(ctx).SearchEngines); engines != "" {
 		values.Set("engines", engines)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/search?"+values.Encode(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Dotty/1.0")
-	client := &http.Client{Timeout: 15 * time.Second}
-	response, err := client.Do(req)
+	response, err := httpclient.AcceptJSON().
+		UserAgent("Dotty/1.0").
+		Timeout(15*time.Second).
+		Query(values).
+		Get(ctx, base+"/search")
 	if err != nil {
 		return map[string]any{"ok": false, "error": "SearXNG 请求失败，请检查搜索服务是否运行。"}, nil
 	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return map[string]any{"ok": false, "error": fmt.Sprintf("SearXNG 返回状态码 %d。", response.StatusCode)}, nil
+	if !response.Successful() {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("SearXNG 返回状态码 %d。", response.Status)}, nil
 	}
-	var payload struct {
+	payload, err := response.JSON[struct {
 		Results []struct {
 			Title   string `json:"title"`
 			URL     string `json:"url"`
 			Content string `json:"content"`
 			Engine  string `json:"engine"`
 		} `json:"results"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+	}]()
+	if err != nil {
 		return map[string]any{"ok": false, "error": "SearXNG 返回了无法解析的数据。"}, nil
 	}
 	results := make([]searchResult, 0, limit)
@@ -99,18 +95,22 @@ func extractPage(ctx context.Context, rawURL string, maxChars int) (any, error) 
 	if maxChars > 30000 {
 		maxChars = 30000
 	}
-	parsed, err := validatePublicURL(rawURL)
+	parsed, err := validatePublicURL(ctx, rawURL)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	client := publicHTTPClient()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain")
-	req.Header.Set("User-Agent", "Dotty/1.0 (+research bot)")
-	response, err := client.Do(req)
+	request := httpclient.Accept("text/html,application/xhtml+xml,text/plain").
+		UserAgent("Dotty/1.0 (+research bot)").
+		Timeout(20 * time.Second).
+		Transport(publicTransport()).
+		CheckRedirect(func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			_, err := validatePublicURL(req.Context(), req.URL.String())
+			return err
+		})
+	response, err := request.Stream(ctx, http.MethodGet, parsed.String())
 	if err != nil {
 		return map[string]any{"ok": false, "error": "读取网页失败：" + err.Error()}, nil
 	}
@@ -170,7 +170,7 @@ func extractHTMLText(raw string) (string, string) {
 	return strings.TrimSpace(title), builder.String()
 }
 
-func validatePublicURL(raw string) (*url.URL, error) {
+func validatePublicURL(ctx context.Context, raw string) (*url.URL, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return nil, fmt.Errorf("只允许 http 和 https URL。")
@@ -185,7 +185,7 @@ func validatePublicURL(raw string) (*url.URL, error) {
 		}
 		return parsed, nil
 	}
-	addresses, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil || len(addresses) == 0 {
 		return nil, fmt.Errorf("无法解析目标主机。")
 	}
@@ -204,9 +204,9 @@ func privateAddress(ip netip.Addr) bool {
 		ip.IsUnspecified() || ip.IsMulticast() || (ip.Is4() && net.IP(ip.AsSlice()).IsPrivate())
 }
 
-func publicHTTPClient() *http.Client {
+func publicTransport() *http.Transport {
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
-	transport := &http.Transport{
+	return &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {
@@ -224,17 +224,6 @@ func publicHTTPClient() *http.Client {
 				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			}
 			return nil, fmt.Errorf("目标地址不是公网地址")
-		},
-	}
-	return &http.Client{
-		Timeout:   20 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("重定向次数过多")
-			}
-			_, err := validatePublicURL(req.URL.String())
-			return err
 		},
 	}
 }
@@ -276,14 +265,7 @@ func firstPriceValue(prices []string) *float64 {
 }
 
 func sendEmail(ctx context.Context, chat *AgentContext, tc ToolContext, args map[string]any) (any, error) {
-	request := mailer.Message{
-		To:      splitAddresses(stringArg(args, "to")),
-		Cc:      splitAddresses(stringArg(args, "cc")),
-		Bcc:     splitAddresses(stringArg(args, "bcc")),
-		Subject: strings.TrimSpace(stringArg(args, "subject")),
-		Text:    stringArg(args, "text"),
-	}
-	if len(request.To) == 0 || request.Subject == "" || strings.TrimSpace(request.Text) == "" {
+	if len(splitAddresses(stringArg(args, "to"))) == 0 || strings.TrimSpace(stringArg(args, "subject")) == "" || strings.TrimSpace(stringArg(args, "text")) == "" {
 		return map[string]any{"ok": false, "error": "邮件参数无效，请检查收件人、主题和正文。"}, nil
 	}
 	if tc.Mode != "run" {
@@ -303,18 +285,37 @@ func sendEmail(ctx context.Context, chat *AgentContext, tc ToolContext, args map
 	if !decision.Approved {
 		return map[string]any{"ok": false, "error": decision.Reason}, nil
 	}
-	approved := decision.Args
-	request = mailer.Message{
-		To:      splitAddresses(stringArg(approved, "to")),
-		Cc:      splitAddresses(stringArg(approved, "cc")),
-		Bcc:     splitAddresses(stringArg(approved, "bcc")),
-		Subject: strings.TrimSpace(stringArg(approved, "subject")),
-		Text:    stringArg(approved, "text"),
+	return sendEmailApproved(ctx, decision.Args)
+}
+
+func sendEmailApproved(ctx context.Context, args map[string]any) (any, error) {
+	to := splitAddresses(stringArg(args, "to"))
+	cc := splitAddresses(stringArg(args, "cc"))
+	bcc := splitAddresses(stringArg(args, "bcc"))
+	subject := strings.TrimSpace(stringArg(args, "subject"))
+	text := stringArg(args, "text")
+	if len(to) == 0 || subject == "" || strings.TrimSpace(text) == "" {
+		return map[string]any{"ok": false, "error": "邮件参数无效，请检查收件人、主题和正文。"}, nil
 	}
-	if err := services.From(ctx).Mailer.Send(ctx, request); err != nil {
+	outbound := mail.To(mailAddresses(to)...)
+	if len(cc) > 0 {
+		outbound = outbound.CC(mailAddresses(cc)...)
+	}
+	if len(bcc) > 0 {
+		outbound = outbound.BCC(mailAddresses(bcc)...)
+	}
+	if err := outbound.Send(ctx, mail.Message{Subject: subject, Text: text}); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	return map[string]any{"ok": true, "accepted": request.To}, nil
+	return map[string]any{"ok": true, "accepted": to}, nil
+}
+
+func mailAddresses(addresses []string) []mail.Recipient {
+	result := make([]mail.Recipient, 0, len(addresses))
+	for _, address := range addresses {
+		result = append(result, mail.Addr(address))
+	}
+	return result
 }
 
 func splitAddresses(raw string) []string {

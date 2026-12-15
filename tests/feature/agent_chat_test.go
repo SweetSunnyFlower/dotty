@@ -127,7 +127,6 @@ func TestChatCanCreateTaskThroughNativeToolLoop(t *testing.T) {
 		return http.StatusOK, sseText("任务已创建。", "stop", 18, 6)
 	})
 	client := newAgentClient(t, fake.Server.URL)
-	ensureTestQueue(t, client)
 	userID := createUser(t, client, "chat-tools@example.com")
 	workspaceID := createWorkspace(t, client, userID, "工具办公室")
 	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
@@ -160,7 +159,9 @@ func TestChatCanCreateTaskThroughNativeToolLoop(t *testing.T) {
 		t.Fatalf("task = %q/%q/%q", taskTitle, source, createdBy)
 	}
 	jobCount, err := db.SelectOne[int](client.Context(),
-		`select count(*)::int from pgboss.job where name = 'bot-run' and data->>'taskId' is not null`)
+		`select count(*)::int from jobs
+		 where payload::jsonb->>'job' = 'agents.run'
+		   and payload::jsonb->'data'->>'taskId' is not null`)
 	if err != nil || jobCount != 1 {
 		t.Fatalf("queued jobs=%d err=%v", jobCount, err)
 	}
@@ -201,6 +202,123 @@ func TestChatCanCreateTaskThroughNativeToolLoop(t *testing.T) {
 	}
 	if !hasToolPart || !hasTextPart {
 		t.Fatalf("persisted parts missing tool/text: %#v", assistant.Parts.V)
+	}
+
+	var replayEvents []map[string]any
+	if err := actions.RunChatStream(client.Context(), userID, botID, actions.ChatInputMessage{
+		ID: "user-msg-2", Role: "user",
+		Parts: []map[string]any{{"type": "text", "text": "整理项目文档"}},
+	}, func(event map[string]any) error {
+		replayEvents = append(replayEvents, event)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertEventType(t, replayEvents, "finish")
+	if len(fake.Bodies) != 2 {
+		t.Fatalf("duplicate chat request called DeepSeek: %d", len(fake.Bodies))
+	}
+	if count, _ := db.SelectOne[int](client.Context(),
+		`select count(*)::int from tasks where workspace_id = cast(? as uuid)`, workspaceID); count != 1 {
+		t.Fatalf("duplicate chat request created %d tasks, want 1", count)
+	}
+	if count, _ := db.SelectOne[int](client.Context(),
+		`select count(*)::int from jobs
+		 where payload::jsonb->>'job' = 'agents.run'
+		   and payload::jsonb->'data'->>'taskId' is not null`); count != 1 {
+		t.Fatalf("duplicate chat request queued %d jobs, want 1", count)
+	}
+}
+
+func TestChatRecordsUsageAndRespectsDailySpendCap(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		return http.StatusOK, sseText("有答案。", "stop", 1000, 500)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	userID := createUser(t, client, "chat-usage@example.com")
+	workspaceID := createWorkspace(t, client, userID, "用量办公室")
+	departmentID := createDepartment(t, client, workspaceID, "助理部", 1)
+	botID := createBot(t, client, workspaceID, departmentID, "助理")
+
+	if err := actions.RunChatStream(client.Context(), userID, botID, actions.ChatInputMessage{
+		ID: "chat-usage-1", Role: "user", Parts: []map[string]any{{"type": "text", "text": "你好"}},
+	}, func(map[string]any) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := db.SelectOne[struct {
+		Count int     `db:"count"`
+		Cost  float64 `db:"cost"`
+	}](client.Context(),
+		`select count(*)::int, coalesce(sum(cost_cents), 0)::float8 as cost
+		 from ai_usage where workspace_id = cast(? as uuid) and kind = 'chat'`,
+		workspaceID,
+	)
+	if err != nil || usage.Count != 1 || usage.Cost <= 0 {
+		t.Fatalf("chat usage = %#v, err=%v", usage, err)
+	}
+
+	if _, err := db.Exec(client.Context(),
+		`update workspaces set daily_spend_cap_cents = 0 where id = cast(? as uuid)`, workspaceID); err != nil {
+		t.Fatal(err)
+	}
+	var blockedEvents []map[string]any
+	if err := actions.RunChatStream(client.Context(), userID, botID, actions.ChatInputMessage{
+		ID: "chat-usage-2", Role: "user", Parts: []map[string]any{{"type": "text", "text": "还能聊吗"}},
+	}, func(event map[string]any) error {
+		blockedEvents = append(blockedEvents, event)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertEventType(t, blockedEvents, "error")
+	if fake.calls != 1 {
+		t.Fatalf("DeepSeek calls = %d, want 1 when cap is exhausted", fake.calls)
+	}
+	count, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from ai_usage where workspace_id = cast(? as uuid) and kind = 'chat'`,
+		workspaceID,
+	)
+	if err != nil || count != 1 {
+		t.Fatalf("usage rows after cap = %d, err=%v", count, err)
+	}
+}
+
+func TestChatRetryReplaysStoredReplyWithoutAnotherModelCall(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		return http.StatusOK, sseText("只回答一次。", "stop", 10, 5)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	userID := createUser(t, client, "chat-retry@example.com")
+	workspaceID := createWorkspace(t, client, userID, "重试办公室")
+	departmentID := createDepartment(t, client, workspaceID, "助理部", 1)
+	botID := createBot(t, client, workspaceID, departmentID, "助理")
+	input := actions.ChatInputMessage{
+		ID: "chat-retry-1", Role: "user", Parts: []map[string]any{{"type": "text", "text": "你好"}},
+	}
+	if err := actions.RunChatStream(client.Context(), userID, botID, input, func(map[string]any) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var events []map[string]any
+	if err := actions.RunChatStream(client.Context(), userID, botID, input, func(event map[string]any) error {
+		events = append(events, event)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertEventType(t, events, "text-delta")
+	assertEventType(t, events, "finish")
+	if fake.calls != 1 {
+		t.Fatalf("DeepSeek calls = %d, want 1", fake.calls)
+	}
+	assistants, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from messages where bot_id = cast(? as uuid) and role = 'assistant'`, botID)
+	if err != nil || assistants != 1 {
+		t.Fatalf("assistant messages=%d err=%v", assistants, err)
+	}
+	usage, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from ai_usage where workspace_id = cast(? as uuid) and kind = 'chat'`, workspaceID)
+	if err != nil || usage != 1 {
+		t.Fatalf("usage rows=%d err=%v", usage, err)
 	}
 }
 

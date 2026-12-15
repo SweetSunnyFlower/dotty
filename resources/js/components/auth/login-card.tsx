@@ -1,11 +1,11 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { ArrowRight, Loader2, LockKeyhole, MailCheck, TriangleAlert } from 'lucide-react';
+import { useForm } from '@inertiajs/react';
 import { BotAvatar } from '@/components/office/bot-avatar';
 import { Input } from '@/components/ui/input';
 import type { Bot } from '@/lib/office/types';
-import { api } from '@/lib/api';
 
 const GREETERS: Array<Pick<Bot, 'name' | 'status' | 'avatar'>> = [
     { name: '总控助理', status: 'working', avatar: { shape: 'sphere', color: '#5c8fd6' } },
@@ -28,19 +28,16 @@ export function LoginCard({
     signupReady: boolean;
 }) {
     const [mode, setMode] = useState<'signin' | 'signup'>('signin');
-    const [pending, setPending] = useState(false);
     const [message, setMessage] = useState<string | null>(error ?? null);
     const [messageTone, setMessageTone] = useState<MessageTone>('error');
-    const [verificationEmail, setVerificationEmail] = useState<string | null>(null);
-    const [verificationSent, setVerificationSent] = useState(false);
-    const [resendPending, setResendPending] = useState(false);
-    const [cooldown, setCooldown] = useState(0);
-
-    useEffect(() => {
-        if (cooldown <= 0) return;
-        const timer = setTimeout(() => setCooldown((value) => Math.max(0, value - 1)), 1000);
-        return () => clearTimeout(timer);
-    }, [cooldown]);
+    const form = useForm({
+        name: '',
+        email: '',
+        password: '',
+        confirmPassword: '',
+        next,
+    });
+    const pending = form.processing;
 
     function showMessage(text: string | null, tone: MessageTone = 'error') {
         setMessage(text);
@@ -49,88 +46,32 @@ export function LoginCard({
 
     function switchMode(nextMode: 'signin' | 'signup') {
         setMode(nextMode);
-        setVerificationEmail(null);
-        setVerificationSent(false);
-        setCooldown(0);
         showMessage(null);
+        form.clearErrors();
     }
 
-    function backToSignIn() {
-        setVerificationSent(false);
-        setVerificationEmail(null);
-        setCooldown(0);
-        showMessage(null);
-        setMode('signin');
-    }
-
-    async function submit(event: FormEvent<HTMLFormElement>) {
+    function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         if (!envReady || (mode === 'signup' && !signupReady)) return;
 
-        const form = event.currentTarget;
-        const data = new FormData(form);
-        const field = (name: string) => {
-            const value = data.get(name);
-            return typeof value === 'string' ? value : '';
-        };
-        const email = field('email').trim().toLowerCase();
-        const password = field('password');
-        const name = field('name').trim() || email.split('@')[0] || '所有者';
-        const confirmPassword = field('confirmPassword');
-
-        if (mode === 'signup' && password !== confirmPassword) {
-            showMessage('两次输入的密码不一致。');
+        if (mode === 'signup' && form.data.password !== form.data.confirmPassword) {
+            form.setError('confirmPassword', '两次输入的密码不一致。');
             return;
         }
 
-        setPending(true);
         showMessage(null);
-
-        try {
-            if (mode === 'signup') {
-                await api('/auth/register', {
-                    method: 'POST',
-                    body: { name, email, password, confirmPassword },
-                });
-                setPending(false);
-                form.reset();
-                setVerificationEmail(email);
-                setVerificationSent(true);
-                setCooldown(60);
-                return;
-            }
-            const result = await api<{ ok: true; next: string }>('/login', {
-                method: 'POST',
-                body: { email, password, next },
-            });
-            setPending(false);
-            window.location.assign(result.next || next || '/workspace');
-        } catch (caught) {
-            const failure = caught as Error & { status?: number };
-            if (failure.status === 403) {
-                setVerificationEmail(email);
-                setVerificationSent(false);
-                setCooldown(60);
-            }
-            showMessage(friendlyAuthError(failure.message));
-            setPending(false);
-        }
-    }
-
-    async function resend() {
-        if (!verificationEmail || !signupReady || cooldown > 0 || resendPending) return;
-        setResendPending(true);
-        showMessage(null);
-
-        try {
-            await api('/auth/resend', { method: 'POST', body: { email: verificationEmail } });
-            setResendPending(false);
-            showMessage('验证邮件已重新发送，请查收（包括垃圾邮件）。', 'success');
-            setCooldown(60);
-        } catch (caught) {
-            setResendPending(false);
-            showMessage(friendlyAuthError(caught instanceof Error ? caught.message : undefined));
-        }
+        form.transform((values) => ({
+            ...values,
+            name: values.name.trim() || values.email.split('@')[0] || '所有者',
+            email: values.email.trim().toLowerCase(),
+        }));
+        form.post(mode === 'signup' ? '/register' : '/login', {
+            preserveScroll: true,
+            onError: (errors) => {
+                const first = errors.form ?? errors.email ?? errors.password ?? errors.confirmPassword ?? errors.name;
+                showMessage(first ? friendlyAuthError(String(first)) : '操作失败，请稍后重试。');
+            },
+        });
     }
 
     return (
@@ -165,155 +106,132 @@ export function LoginCard({
                 )}
                 {envReady && !signupReady && mode === 'signup' && (
                     <Notice tone="warn">
-                        邮箱验证尚未配置。注册需要 SMTP，请在 <code className="font-mono">.env</code> 中配置{' '}
-                        <code className="font-mono">SMTP_*</code> 和 <code className="font-mono">EMAIL_FROM</code>。
+                        邮箱验证尚未配置。请在 <code className="font-mono">.env</code> 中配置{' '}
+                        <code className="font-mono">MAIL_MAILER</code> 及对应邮件发送参数。
                     </Notice>
                 )}
                 {message && <Notice tone={messageTone}>{message}</Notice>}
-                {!verificationSent && mode === 'signin' && verificationEmail && signupReady && (
+                <div className="mt-5 grid grid-cols-2 gap-1 rounded-[12px] border-2 border-ink bg-field p-1">
                     <button
                         type="button"
-                        onClick={resend}
-                        disabled={resendPending || cooldown > 0}
-                        className="mt-2 text-[12.5px] font-bold text-[#1d6ff4] underline underline-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                        onClick={() => switchMode('signin')}
+                        className={`rounded-[8px] px-3 py-2 text-[13px] font-bold ${mode === 'signin' ? 'bg-chip-sky text-ink' : 'text-ink/60'}`}
                     >
-                        {resendPending
-                            ? '发送中…'
-                            : cooldown > 0
-                              ? `重新发送验证邮件（${cooldown}s）`
-                              : '重新发送验证邮件'}
+                        登录
                     </button>
-                )}
+                    <button
+                        type="button"
+                        onClick={() => switchMode('signup')}
+                        className={`rounded-[8px] px-3 py-2 text-[13px] font-bold ${mode === 'signup' ? 'bg-chip-sky text-ink' : 'text-ink/60'}`}
+                    >
+                        创建账户
+                    </button>
+                </div>
 
-                {verificationSent ? (
-                    <div className="mt-5 rounded-[12px] border-2 border-ink/70 bg-chip-sky px-4 py-4">
-                        <div className="flex items-center gap-2">
-                            <MailCheck className="size-5 text-status-working" />
-                            <h2 className="text-[16px] font-extrabold text-ink">检查你的邮箱</h2>
-                        </div>
-                        <p className="mt-2 text-[13.5px] leading-relaxed text-ink/80">
-                            如果该邮箱可以注册，验证邮件会发送到{' '}
-                            <strong className="break-all">{verificationEmail}</strong>。 点击邮件里的链接完成注册，链接
-                            1 小时内有效。
-                        </p>
-                        <button
-                            type="button"
-                            onClick={resend}
-                            disabled={resendPending || cooldown > 0}
-                            className="fn-sticker mt-4 h-11 w-full justify-center bg-field text-[13px]"
-                        >
-                            {resendPending ? (
-                                <Loader2 className="size-4 animate-spin" />
-                            ) : (
-                                <MailCheck className="size-4" />
-                            )}
-                            {resendPending ? '发送中…' : cooldown > 0 ? `重新发送（${cooldown}s）` : '重新发送验证邮件'}
-                        </button>
-                        <button
-                            type="button"
-                            onClick={backToSignIn}
-                            className="mt-3 w-full text-center text-[12.5px] font-bold text-ink/70 underline underline-offset-2"
-                        >
-                            返回登录
-                        </button>
-                    </div>
-                ) : (
-                    <>
-                        <div className="mt-5 grid grid-cols-2 gap-1 rounded-[12px] border-2 border-ink bg-field p-1">
-                            <button
-                                type="button"
-                                onClick={() => switchMode('signin')}
-                                className={`rounded-[8px] px-3 py-2 text-[13px] font-bold ${mode === 'signin' ? 'bg-chip-sky text-ink' : 'text-ink/60'}`}
-                            >
-                                登录
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => switchMode('signup')}
-                                className={`rounded-[8px] px-3 py-2 text-[13px] font-bold ${mode === 'signup' ? 'bg-chip-sky text-ink' : 'text-ink/60'}`}
-                            >
-                                创建账户
-                            </button>
-                        </div>
-
-                        <form onSubmit={submit} className="mt-4 flex flex-col gap-2.5">
-                            {mode === 'signup' && (
-                                <>
-                                    <label htmlFor="name" className="font-mono text-[12.5px] text-ink-muted">
-                                        名称
-                                    </label>
-                                    <Input
-                                        id="name"
-                                        name="name"
-                                        autoComplete="name"
-                                        placeholder="你的名称"
-                                        disabled={!envReady || pending || !signupReady}
-                                        className="h-11 rounded-[12px] border-2 border-ink/80 bg-field px-3 text-[15px]"
-                                    />
-                                </>
-                            )}
-                            <label htmlFor="email" className="font-mono text-[12.5px] text-ink-muted">
-                                邮箱
+                <form onSubmit={submit} className="mt-4 flex flex-col gap-2.5">
+                    {mode === 'signup' && (
+                        <>
+                            <label htmlFor="name" className="font-mono text-[12.5px] text-ink-muted">
+                                名称
                             </label>
                             <Input
-                                id="email"
-                                name="email"
-                                type="email"
-                                autoComplete="email"
-                                required
-                                placeholder="you@example.com"
-                                disabled={!envReady || pending || (mode === 'signup' && !signupReady)}
+                                id="name"
+                                name="name"
+                                autoComplete="name"
+                                value={form.data.name}
+                                onChange={(event) => form.setData('name', event.target.value)}
+                                placeholder="你的名称"
+                                disabled={!envReady || pending || !signupReady}
                                 className="h-11 rounded-[12px] border-2 border-ink/80 bg-field px-3 text-[15px]"
                             />
-                            <label htmlFor="password" className="font-mono text-[12.5px] text-ink-muted">
-                                密码
+                            {form.errors.name && (
+                                <p role="alert" className="text-[12px] text-[#b5473f]">
+                                    {form.errors.name}
+                                </p>
+                            )}
+                        </>
+                    )}
+                    <label htmlFor="email" className="font-mono text-[12.5px] text-ink-muted">
+                        邮箱
+                    </label>
+                    <Input
+                        id="email"
+                        name="email"
+                        type="email"
+                        autoComplete="email"
+                        required
+                        value={form.data.email}
+                        onChange={(event) => form.setData('email', event.target.value)}
+                        placeholder="you@example.com"
+                        disabled={!envReady || pending || (mode === 'signup' && !signupReady)}
+                        className="h-11 rounded-[12px] border-2 border-ink/80 bg-field px-3 text-[15px]"
+                    />
+                    {form.errors.email && (
+                        <p role="alert" className="text-[12px] text-[#b5473f]">
+                            {form.errors.email}
+                        </p>
+                    )}
+                    <label htmlFor="password" className="font-mono text-[12.5px] text-ink-muted">
+                        密码
+                    </label>
+                    <Input
+                        id="password"
+                        name="password"
+                        type="password"
+                        autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                        minLength={8}
+                        required
+                        value={form.data.password}
+                        onChange={(event) => form.setData('password', event.target.value)}
+                        placeholder="至少 8 个字符"
+                        disabled={!envReady || pending || (mode === 'signup' && !signupReady)}
+                        className="h-11 rounded-[12px] border-2 border-ink/80 bg-field px-3 text-[15px]"
+                    />
+                    {form.errors.password && (
+                        <p role="alert" className="text-[12px] text-[#b5473f]">
+                            {form.errors.password}
+                        </p>
+                    )}
+                    {mode === 'signup' && (
+                        <>
+                            <label htmlFor="confirmPassword" className="font-mono text-[12.5px] text-ink-muted">
+                                确认密码
                             </label>
                             <Input
-                                id="password"
-                                name="password"
+                                id="confirmPassword"
+                                name="confirmPassword"
                                 type="password"
-                                autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                                autoComplete="new-password"
                                 minLength={8}
                                 required
-                                placeholder="至少 8 个字符"
-                                disabled={!envReady || pending || (mode === 'signup' && !signupReady)}
+                                value={form.data.confirmPassword}
+                                onChange={(event) => form.setData('confirmPassword', event.target.value)}
+                                placeholder="再次输入密码"
+                                disabled={!envReady || pending || !signupReady}
                                 className="h-11 rounded-[12px] border-2 border-ink/80 bg-field px-3 text-[15px]"
                             />
-                            {mode === 'signup' && (
-                                <>
-                                    <label htmlFor="confirmPassword" className="font-mono text-[12.5px] text-ink-muted">
-                                        确认密码
-                                    </label>
-                                    <Input
-                                        id="confirmPassword"
-                                        name="confirmPassword"
-                                        type="password"
-                                        autoComplete="new-password"
-                                        minLength={8}
-                                        required
-                                        placeholder="再次输入密码"
-                                        disabled={!envReady || pending || !signupReady}
-                                        className="h-11 rounded-[12px] border-2 border-ink/80 bg-field px-3 text-[15px]"
-                                    />
-                                </>
+                            {form.errors.confirmPassword && (
+                                <p role="alert" className="text-[12px] text-[#b5473f]">
+                                    {form.errors.confirmPassword}
+                                </p>
                             )}
-                            <button
-                                type="submit"
-                                disabled={!envReady || pending || (mode === 'signup' && !signupReady)}
-                                className="fn-sticker mt-1 h-12 w-full justify-center bg-[#1d6ff4] text-white"
-                            >
-                                {pending ? (
-                                    <Loader2 className="size-4.5 animate-spin" />
-                                ) : mode === 'signin' ? (
-                                    <LockKeyhole className="size-4.5" />
-                                ) : (
-                                    <ArrowRight className="size-4.5" />
-                                )}
-                                {pending ? '处理中…' : mode === 'signin' ? '登录' : '创建账户'}
-                            </button>
-                        </form>
-                    </>
-                )}
+                        </>
+                    )}
+                    <button
+                        type="submit"
+                        disabled={!envReady || pending || (mode === 'signup' && !signupReady)}
+                        className="fn-sticker mt-1 h-12 w-full justify-center bg-[#1d6ff4] text-white"
+                    >
+                        {pending ? (
+                            <Loader2 className="size-4.5 animate-spin" />
+                        ) : mode === 'signin' ? (
+                            <LockKeyhole className="size-4.5" />
+                        ) : (
+                            <ArrowRight className="size-4.5" />
+                        )}
+                        {pending ? '处理中…' : mode === 'signin' ? '登录' : '创建账户'}
+                    </button>
+                </form>
 
                 <p className="mt-5 text-center font-mono text-[11.5px] text-ink-muted">
                     Bot 不会在未经你批准的情况下发送、支付、发布、删除或合并任何内容。

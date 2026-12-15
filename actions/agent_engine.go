@@ -3,18 +3,21 @@ package actions
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 
+	"app/models"
 	"app/services"
 	"app/support/deepseek"
 )
@@ -67,20 +70,34 @@ func RunChatStream(
 	if err != nil {
 		return err
 	}
-	if err := SaveUserMessage(ctx, chat.Bot, StoredMessage{
+	messageID := chatReplyMessageID(botID, input.ID)
+	inserted, err := SaveUserMessage(ctx, chat.Bot, StoredMessage{
 		ID: input.ID, Role: input.Role, Parts: input.Parts, Channel: input.Channel,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("保存消息失败，请检查网络后重试: %w", err)
+	}
+	if !inserted {
+		parts, found, err := loadAssistantMessageParts(ctx, chat.Bot.ID, messageID)
+		if err != nil {
+			return err
+		}
+		if found {
+			return replayAssistantParts(messageID, parts, emit)
+		}
+		_ = emit(map[string]any{"type": "error", "errorText": "这条消息已发送，正在处理中，请稍候刷新对话。"})
+		_ = emit(map[string]any{"type": "finish", "finishReason": "stop"})
+		return nil
 	}
 
 	toolbox, err := buildAgentToolbox(ctx, chat, ToolContext{
-		Mode: "chat", UserID: userID, Source: "web",
+		Mode: "chat", UserID: userID, Source: "web", TurnID: botID + ":" + input.ID,
 	})
 	if err != nil {
 		return err
 	}
 
-	now := time.Now()
+	now := date.Now(ctx)
 	systemPrompt := BuildInstructions(chat, now)
 	modelMessages := []deepseek.Message{{Role: "system", Content: systemPrompt}}
 	modelMessages = append(modelMessages, ConvertStoredHistory(history)...)
@@ -92,31 +109,27 @@ func RunChatStream(
 	if chat.Bot.Role == "head" {
 		chatDetail = "正在规划你的请求"
 	}
-	claimed, err := db.Exec(ctx,
-		`update bots set status = 'working', status_detail = ?, last_active_at = now()
-		 where id = cast(? as uuid) and status = 'resting'`,
-		chatDetail, chat.Bot.ID,
-	)
-	wasResting := false
-	if err == nil {
-		if count, _ := claimed.RowsAffected(); count > 0 {
-			wasResting = true
-		}
+	claimed, err := model.Query[models.Bot]().
+		WhereEq("id", chat.Bot.ID).
+		WhereEq("status", "resting").
+		Update(ctx, db.Values{"status": "working", "status_detail": chatDetail, "last_active_at": date.Now(ctx)})
+	wasResting := err == nil && claimed > 0
+	if wasResting {
+		BroadcastWorkspaceChange(ctx, chat.Bot.WorkspaceID, "bots", "updated", &botID, nil)
 	}
 	restore := func() {
 		if !wasResting {
 			return
 		}
-		_, _ = db.Exec(ctx,
-			`update bots
-			 set status = 'resting', status_detail = '休息中', last_active_at = now()
-			 where id = cast(? as uuid) and status = 'working' and status_detail = ?`,
-			chat.Bot.ID, chatDetail,
-		)
+		_, _ = model.Query[models.Bot]().
+			WhereEq("id", chat.Bot.ID).
+			WhereEq("status", "working").
+			WhereEq("status_detail", chatDetail).
+			Update(ctx, db.Values{"status": "resting", "status_detail": "休息中", "last_active_at": date.Now(ctx)})
+		BroadcastWorkspaceChange(ctx, chat.Bot.WorkspaceID, "bots", "updated", &botID, nil)
 	}
 	defer restore()
 
-	messageID := "msg" + randomHex(8)
 	channel := input.Channel
 	if channel == "" {
 		channel = "web"
@@ -131,12 +144,24 @@ func RunChatStream(
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
+		usage, err := DailyUsageForWorkspace(ctx, chat.Bot.WorkspaceID, date.Now(ctx))
+		if err != nil {
+			return err
+		}
+		if usage.SpentCents >= float64(usage.SpendCapCents) {
+			_ = emit(map[string]any{
+				"type":      "error",
+				"errorText": fmt.Sprintf("今日费用上限（$%.2f）已用完，请提高额度或明天再试。", float64(usage.SpendCapCents)/100),
+			})
+			finishReason = "stop"
+			break
+		}
 		stepCount++
 		_ = emit(map[string]any{"type": "start-step"})
 		assistantParts = append(assistantParts, map[string]any{"type": "step-start"})
 
-		textID := fmt.Sprintf("txt_%d_%s", step, randomHex(3))
-		reasoningID := fmt.Sprintf("rsn_%d_%s", step, randomHex(3))
+		textID := fmt.Sprintf("txt_%d_%s", step, randomHex(ctx, 3))
+		reasoningID := fmt.Sprintf("rsn_%d_%s", step, randomHex(ctx, 3))
 		textOpen := false
 		reasoningOpen := false
 
@@ -177,6 +202,12 @@ func RunChatStream(
 			message := friendlyAIError(streamErr)
 			_ = emit(map[string]any{"type": "error", "errorText": message})
 			return nil
+		}
+		stepCents := estimateStepCostCents(chat.Bot.Model, result.Usage)
+		if err := recordAIUsage(ctx, chat.Bot.WorkspaceID, usageKindChat, messageID,
+			fmt.Sprintf("chat:%s:%s:%d", botID, input.ID, stepCount), chat.Bot.Model, result.Usage, stepCents); err != nil {
+			_ = emit(map[string]any{"type": "error", "errorText": "记录 AI 用量失败，请稍后重试。"})
+			return err
 		}
 
 		if result.Reasoning != "" {
@@ -240,7 +271,7 @@ func RunChatStream(
 				"toolName": call.Function.Name, "input": args,
 			})
 
-			output, executeErr := toolbox.execute(ctx, call.Function.Name, args)
+			output, executeErr := toolbox.execute(withToolCallID(ctx, call.ID), call.Function.Name, args)
 			if executeErr != nil {
 				if ctx.Err() != nil {
 					return nil
@@ -281,28 +312,89 @@ func RunChatStream(
 	}
 
 	if len(assistantParts) > 0 {
-		_, err = db.Exec(ctx,
-			`insert into messages (workspace_id, bot_id, role, parts, channel, ui_id)
-			 values (cast(? as uuid), cast(? as uuid), 'assistant', cast(? as jsonb), ?, ?)
-			 on conflict (bot_id, ui_id) where ui_id is not null do nothing`,
-			chat.Bot.WorkspaceID, chat.Bot.ID, db.NewJSON(assistantParts), channel, messageID,
-		)
+		_, err = db.Table("messages").InsertOrIgnore(ctx, db.Values{
+			"workspace_id": chat.Bot.WorkspaceID, "bot_id": chat.Bot.ID, "role": "assistant",
+			"parts": db.NewJSON(assistantParts), "channel": channel, "ui_id": messageID,
+		})
 		if err != nil {
 			_ = emit(map[string]any{"type": "error", "errorText": "回复已生成，但保存聊天记录失败，请重试。"})
 		}
 	}
-	_, _ = db.Exec(ctx,
-		`update bots set last_active_at = now() where id = cast(? as uuid)`,
-		chat.Bot.ID,
-	)
+	_, _ = model.Query[models.Bot]().WhereEq("id", chat.Bot.ID).Update(ctx, db.Values{"last_active_at": date.Now(ctx)})
+	BroadcastWorkspaceChange(ctx, chat.Bot.WorkspaceID, "messages", "created", &botID, nil)
 	_ = emit(map[string]any{"type": "finish", "finishReason": finishReason})
 	_ = stepCount
 	return nil
 }
 
+func chatReplyMessageID(botID, userMessageID string) string {
+	digest := sha256.Sum256([]byte(botID + "\x00" + userMessageID))
+	return "reply-" + hex.EncodeToString(digest[:16])
+}
+
+func loadAssistantMessageParts(ctx context.Context, botID, uiID string) ([]map[string]any, bool, error) {
+	message, err := model.Query[models.Message]().
+		WhereEq("bot_id", botID).
+		WhereEq("ui_id", uiID).
+		WhereEq("role", "assistant").
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return message.Parts.V, true, nil
+}
+
+func replayAssistantParts(messageID string, parts []map[string]any, emit UIEvent) error {
+	_ = emit(map[string]any{"type": "start", "messageId": messageID})
+	for index, part := range parts {
+		partType, _ := part["type"].(string)
+		switch {
+		case partType == "step-start":
+			_ = emit(map[string]any{"type": "start-step"})
+		case partType == "text" || partType == "reasoning":
+			text, _ := part["text"].(string)
+			kind := "text"
+			if partType == "reasoning" {
+				kind = "reasoning"
+			}
+			id := fmt.Sprintf("replay-%s-%d", kind, index)
+			_ = emit(map[string]any{"type": kind + "-start", "id": id})
+			if text != "" {
+				_ = emit(map[string]any{"type": kind + "-delta", "id": id, "delta": text})
+			}
+			_ = emit(map[string]any{"type": kind + "-end", "id": id})
+		case strings.HasPrefix(partType, "tool-"):
+			toolName := strings.TrimPrefix(partType, "tool-")
+			if toolName == "dynamic-tool" {
+				toolName, _ = part["toolName"].(string)
+			}
+			toolCallID, _ := part["toolCallId"].(string)
+			if toolCallID == "" {
+				toolCallID = fmt.Sprintf("replay-call-%d", index)
+			}
+			_ = emit(map[string]any{"type": "tool-input-start", "toolCallId": toolCallID, "toolName": toolName})
+			_ = emit(map[string]any{
+				"type": "tool-input-available", "toolCallId": toolCallID, "toolName": toolName, "input": part["input"],
+			})
+			if state, _ := part["state"].(string); state == "output-error" {
+				_ = emit(map[string]any{
+					"type": "tool-output-error", "toolCallId": toolCallID,
+					"errorText": fmt.Sprint(part["errorText"]),
+				})
+			} else {
+				_ = emit(map[string]any{"type": "tool-output-available", "toolCallId": toolCallID, "output": part["output"]})
+			}
+		}
+	}
+	return emit(map[string]any{"type": "finish", "finishReason": "stop"})
+}
+
 func buildAgentToolbox(ctx context.Context, chat *AgentContext, tc ToolContext) (*agentToolbox, error) {
 	_ = ctx
-	nativeList := BuildNativeTools(chat, tc)
+	nativeList := BuildNativeTools(ctx, chat, tc)
 	toolbox := &agentToolbox{
 		native: make(map[string]AgentTool, len(nativeList)),
 	}
@@ -370,10 +462,10 @@ func ValidateChatInput(input ChatInputMessage) bool {
 	return validChatInput(input)
 }
 
-func randomHex(size int) string {
+func randomHex(ctx context.Context, size int) string {
 	buffer := make([]byte, size)
 	if _, err := rand.Read(buffer); err != nil {
-		return fmt.Sprintf("%x", time.Now().UnixNano())
+		return fmt.Sprintf("%x", date.Now(ctx).UnixNano())
 	}
 	return hex.EncodeToString(buffer)
 }

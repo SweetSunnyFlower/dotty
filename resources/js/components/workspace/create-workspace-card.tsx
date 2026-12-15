@@ -1,10 +1,10 @@
 'use client';
 
-import { useState, useSyncExternalStore, type FormEvent } from 'react';
+import { useEffect, useSyncExternalStore, type FormEvent } from 'react';
+import { Link, useForm } from '@inertiajs/react';
 import { ArrowRight, Loader2 } from 'lucide-react';
 import { BotAvatar } from '@/components/office/bot-avatar';
 import { Input } from '@/components/ui/input';
-import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { FLOOR_PALETTE } from '@/lib/office/floors';
 import { WORKSPACE_ICONS } from '@/lib/office/workspace-icons';
@@ -42,30 +42,26 @@ const noop = () => () => {};
 
 /** Name + icon for a new workspace, with a preview of the starter building it comes with. */
 export function CreateWorkspaceCard({ firstTime, cancelHref }: { firstTime: boolean; cancelHref?: string }) {
-    const [icon, setIcon] = useState(WORKSPACE_ICONS[0]);
-    const [name, setName] = useState('');
-    const [error, setError] = useState<string | null>(null);
-    const [pending, setPending] = useState(false);
     const timezone = useSyncExternalStore(
         noop,
         () => Intl.DateTimeFormat().resolvedOptions().timeZone,
         () => '',
     );
+    const form = useForm({ name: '', icon: WORKSPACE_ICONS[0], timezone });
+    const { name, icon } = form.data;
+    const pending = form.processing;
+    const formErrors = form.errors as Record<string, unknown>;
+    const error = (formErrors.form ?? form.errors.name ?? form.errors.icon ?? form.errors.timezone) as
+        | string
+        | undefined;
 
-    const submit = async (event: FormEvent<HTMLFormElement>) => {
+    useEffect(() => {
+        if (timezone && form.data.timezone !== timezone) form.setData('timezone', timezone);
+    }, [form, timezone]);
+
+    const submit = (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
-        setPending(true);
-        setError(null);
-        try {
-            const result = await api<{ ok: true; id: string }>('/workspaces', {
-                method: 'POST',
-                body: { name, icon, timezone },
-            });
-            window.location.assign(`/workspace/${result.id}`);
-        } catch (caught) {
-            setError(caught instanceof Error ? caught.message : '创建工作空间失败，请重试。');
-            setPending(false);
-        }
+        form.post('/workspace', { preserveScroll: true });
     };
 
     return (
@@ -80,9 +76,6 @@ export function CreateWorkspaceCard({ firstTime, cancelHref }: { firstTime: bool
                 </p>
 
                 <form onSubmit={submit} className="mt-5 flex flex-col gap-4">
-                    <input type="hidden" name="icon" value={icon} />
-                    <input type="hidden" name="timezone" value={timezone} />
-
                     <div className="flex flex-col gap-1.5">
                         <label htmlFor="ws-name" className="font-mono text-[12.5px] text-ink-muted">
                             工作空间名称
@@ -94,7 +87,7 @@ export function CreateWorkspaceCard({ firstTime, cancelHref }: { firstTime: bool
                             maxLength={60}
                             autoFocus
                             value={name}
-                            onChange={(e) => setName(e.target.value)}
+                            onChange={(e) => form.setData('name', e.target.value)}
                             placeholder="例如：我的 AI 团队"
                             className="h-11 rounded-[12px] border-2 border-ink/80 bg-field px-3 text-[15px]"
                         />
@@ -107,7 +100,7 @@ export function CreateWorkspaceCard({ firstTime, cancelHref }: { firstTime: bool
                                 <button
                                     key={i}
                                     type="button"
-                                    onClick={() => setIcon(i)}
+                                    onClick={() => form.setData('icon', i)}
                                     aria-pressed={icon === i}
                                     aria-label={`使用 ${i} 作为图标`}
                                     className={cn(
@@ -146,9 +139,9 @@ export function CreateWorkspaceCard({ firstTime, cancelHref }: { firstTime: bool
                             {pending ? '正在搭建办公室…' : '创建工作空间'}
                         </button>
                         {cancelHref && (
-                            <a href={cancelHref} className="fn-sticker h-12">
+                            <Link href={cancelHref} className="fn-sticker h-12">
                                 取消
-                            </a>
+                            </Link>
                         )}
                     </div>
                 </form>

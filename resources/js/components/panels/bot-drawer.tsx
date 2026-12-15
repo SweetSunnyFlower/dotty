@@ -123,7 +123,7 @@ export function BotDrawer({ botId }: { botId: string }) {
                                 <li>
                                     <button
                                         type="button"
-                                        className="fn-pill"
+                                        className="fn-pill max-w-full text-left whitespace-normal"
                                         onClick={() => openEditor({ type: 'routine', botId: bot.id })}
                                     >
                                         <Plus className="size-3.5" /> 为 {bot.name} 添加例行任务

@@ -2,7 +2,7 @@ package actions
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"strings"
@@ -10,10 +10,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"go.laravel.com/auth"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 
-	"app/support/backendauth"
+	"app/models"
 )
 
 const approvalLifetime = 72 * time.Hour
@@ -33,20 +35,7 @@ type ApprovalInput struct {
 	Note     string              `json:"note"`
 }
 
-type itemRow struct {
-	ID               string                   `db:"id"`
-	WorkspaceID      string                   `db:"workspace_id"`
-	BotID            *string                  `db:"bot_id"`
-	Kind             string                   `db:"kind"`
-	Action           *string                  `db:"action"`
-	Status           string                   `db:"status"`
-	Title            string                   `db:"title"`
-	ToolKey          *string                  `db:"tool_key"`
-	Preview          db.JSON[map[string]any]  `db:"preview"`
-	Input            *db.JSON[map[string]any] `db:"input"`
-	CreatedAt        time.Time                `db:"created_at"`
-	WaitpointTokenID *string                  `db:"waitpoint_token_id"`
-}
+type itemRow = models.InboxItem
 
 func DecideApproval(ctx context.Context, itemID string, input ApprovalInput) error {
 	item, err := pendingItem(ctx, itemID, "approval")
@@ -63,9 +52,9 @@ func DecideApproval(ctx context.Context, itemID string, input ApprovalInput) err
 			return userError(http.StatusUnprocessableEntity, "备注不能超过 4,000 个字符。")
 		}
 		if note == "" {
-			return decide(ctx, item.ID, `status = 'rejected', answer = null, edited_payload = null`)
+			return decideAndMaybeResume(ctx, item, db.Values{"status": "rejected", "answer": nil, "edited_payload": nil})
 		}
-		return decide(ctx, item.ID, `status = 'rejected', answer = ?, edited_payload = null`, note)
+		return decideAndMaybeResume(ctx, item, db.Values{"status": "rejected", "answer": note, "edited_payload": nil})
 	}
 
 	var edited map[string]any
@@ -97,9 +86,9 @@ func DecideApproval(ctx context.Context, itemID string, input ApprovalInput) err
 		return approveRoutine(ctx, item, proposal, edited)
 	}
 	if edited == nil {
-		return decide(ctx, item.ID, `status = 'approved', edited_payload = null`)
+		return decideAndMaybeResume(ctx, item, db.Values{"status": "approved", "edited_payload": nil})
 	}
-	return decide(ctx, item.ID, `status = 'approved', edited_payload = cast(? as jsonb)`, db.NewJSON(edited))
+	return decideAndMaybeResume(ctx, item, db.Values{"status": "approved", "edited_payload": db.NewJSON(edited)})
 }
 
 func AnswerQuestion(ctx context.Context, itemID, answer string) error {
@@ -111,7 +100,7 @@ func AnswerQuestion(ctx context.Context, itemID, answer string) error {
 	if err != nil {
 		return err
 	}
-	return decide(ctx, item.ID, `status = 'answered', answer = ?`, text)
+	return decideAndMaybeResume(ctx, item, db.Values{"status": "answered", "answer": text})
 }
 
 func SkipQuestion(ctx context.Context, itemID string) error {
@@ -119,7 +108,7 @@ func SkipQuestion(ctx context.Context, itemID string) error {
 	if err != nil {
 		return err
 	}
-	return decide(ctx, item.ID, `status = 'rejected', answer = null`)
+	return decideAndMaybeResume(ctx, item, db.Values{"status": "rejected", "answer": nil})
 }
 
 func DeclineAccess(ctx context.Context, itemID string) error {
@@ -127,29 +116,26 @@ func DeclineAccess(ctx context.Context, itemID string) error {
 	if err != nil {
 		return err
 	}
-	return decide(ctx, item.ID, `status = 'rejected', answer = null`)
+	return decideAndMaybeResume(ctx, item, db.Values{"status": "rejected", "answer": nil})
 }
 
 func pendingItem(ctx context.Context, itemID, kind string) (itemRow, error) {
 	if _, err := uuid.Parse(itemID); err != nil {
 		return itemRow{}, userError(http.StatusNotFound, "事项不存在。")
 	}
-	items, err := db.Select[itemRow](ctx,
-		`select i.id::text, i.workspace_id::text, i.bot_id::text,
-		        i.kind::text, i.action::text, i.status::text, i.title, i.tool_key,
-		        i.preview, i.input, i.created_at, i.waitpoint_token_id
-		 from inbox_items i
-		 join workspaces w on w.id = i.workspace_id
-		 where i.id = cast(? as uuid) and w.owner_id = cast(? as uuid)`,
-		itemID, backendauth.UserID(ctx),
-	)
+	item, err := model.Find[models.InboxItem](ctx, itemID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return itemRow{}, userError(http.StatusNotFound, "事项不存在，或者你没有访问权限。")
+		}
 		return itemRow{}, err
 	}
-	if len(items) == 0 {
-		return itemRow{}, userError(http.StatusNotFound, "事项不存在，或者你没有访问权限。")
+	if _, err := AuthorizeWorkspace(ctx, item.WorkspaceID); err != nil {
+		if _, denied := errors.AsType[*auth.Denial](err); denied || db.IsNotFound(err) {
+			return itemRow{}, userError(http.StatusNotFound, "事项不存在，或者你没有访问权限。")
+		}
+		return itemRow{}, err
 	}
-	item := items[0]
 	if item.Kind != kind {
 		return itemRow{}, userError(http.StatusConflict, "事项类型不匹配，请刷新页面。")
 	}
@@ -174,40 +160,45 @@ func GrantAppAccess(ctx context.Context, itemID string) error {
 	if item.BotID == nil {
 		return userError(http.StatusNotFound, "这个 Bot 已不存在。")
 	}
-	connections, err := db.Select[int](ctx,
-		`select 1 from connections
-		 where workspace_id = cast(? as uuid) and provider = 'github' and status = 'active'`,
-		item.WorkspaceID,
-	)
+	connections, err := db.Table("connections").
+		WhereEq("workspace_id", item.WorkspaceID).
+		WhereEq("provider", "github").
+		WhereEq("status", "active").
+		Count(ctx)
 	if err != nil {
 		return err
 	}
-	if len(connections) == 0 {
+	if connections == 0 {
 		return userError(http.StatusUnprocessableEntity, "请先连接 GitHub，然后再授予权限。")
 	}
-	appKeys, err := db.Select[[]string](ctx,
-		`select app_keys from bots where id = cast(? as uuid) and workspace_id = cast(? as uuid)`,
-		*item.BotID, item.WorkspaceID,
-	)
+	bot, err := model.Find[models.Bot](ctx, *item.BotID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return userError(http.StatusNotFound, "这个 Bot 已不存在。")
+		}
 		return err
 	}
-	if len(appKeys) == 0 {
+	if bot.WorkspaceID != item.WorkspaceID {
 		return userError(http.StatusNotFound, "这个 Bot 已不存在。")
 	}
-	keys := appKeys[0]
+	keys := bot.AppKeys
 	if !hasAppKey(keys, slug) {
 		keys = append(keys, slug)
 	}
-	return db.Transaction(ctx, func(txCtx context.Context) error {
-		if _, err := db.Exec(txCtx,
-			`update bots set app_keys = ? where id = cast(? as uuid) and workspace_id = cast(? as uuid)`,
-			keys, *item.BotID, item.WorkspaceID,
-		); err != nil {
+	err = db.Transaction(ctx, func(txCtx context.Context) error {
+		if err := model.Update(txCtx, &bot, db.Values{"app_keys": keys}); err != nil {
 			return err
 		}
-		return decide(txCtx, item.ID, `status = 'approved', edited_payload = null`)
+		if err := decide(txCtx, item.ID, db.Values{"status": "approved", "edited_payload": nil}); err != nil {
+			return err
+		}
+		return resumeWaitingRun(txCtx, item)
 	})
+	if err == nil {
+		botID := bot.ID
+		BroadcastWorkspaceChange(ctx, item.WorkspaceID, "inbox_items", "updated", &botID, item.TaskID)
+	}
+	return err
 }
 
 func HandOffForApp(ctx context.Context, itemID, botID string) error {
@@ -222,30 +213,26 @@ func HandOffForApp(ctx context.Context, itemID, botID string) error {
 	if slug != "github" {
 		return userError(http.StatusNotImplemented, "Composio 连接器未迁移，仅支持 GitHub App。")
 	}
-	target, err := db.Select[struct {
-		Name    string   `db:"name"`
-		AppKeys []string `db:"app_keys"`
-	}](ctx,
-		`select name, app_keys from bots
-		 where id = cast(? as uuid) and workspace_id = cast(? as uuid)`,
-		botID, item.WorkspaceID,
-	)
+	target, err := model.Find[models.Bot](ctx, botID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return userError(http.StatusUnprocessableEntity, "请选择这个工作空间里的另一个 Bot。")
+		}
 		return err
 	}
-	if len(target) == 0 || (item.BotID != nil && *item.BotID == botID) {
+	if target.WorkspaceID != item.WorkspaceID || (item.BotID != nil && *item.BotID == botID) {
 		return userError(http.StatusUnprocessableEntity, "请选择这个工作空间里的另一个 Bot。")
 	}
-	if !hasAppKey(target[0].AppKeys, slug) {
-		return userError(http.StatusUnprocessableEntity, target[0].Name+" 也没有 GitHub 的访问权限。")
+	if !hasAppKey(target.AppKeys, slug) {
+		return userError(http.StatusUnprocessableEntity, target.Name+" 也没有 GitHub 的访问权限。")
 	}
-	handoff := map[string]any{"handoff": map[string]any{"botId": botID, "botName": target[0].Name}}
+	handoff := map[string]any{"handoff": map[string]any{"botId": botID, "botName": target.Name}}
 	if item.WaitpointTokenID != nil && *item.WaitpointTokenID != "" {
-		return decide(ctx, item.ID, `status = 'answered', edited_payload = cast(? as jsonb)`, db.NewJSON(handoff))
+		return decideAndMaybeResume(ctx, item, db.Values{"status": "answered", "edited_payload": db.NewJSON(handoff)})
 	}
 
-	return db.Transaction(ctx, func(txCtx context.Context) error {
-		if err := decide(txCtx, item.ID, `status = 'answered', edited_payload = cast(? as jsonb)`, db.NewJSON(handoff)); err != nil {
+	err = db.Transaction(ctx, func(txCtx context.Context) error {
+		if err := decide(txCtx, item.ID, db.Values{"status": "answered", "edited_payload": db.NewJSON(handoff)}); err != nil {
 			return err
 		}
 		why, _ := item.Preview.V["why"].(string)
@@ -253,25 +240,27 @@ func HandOffForApp(ctx context.Context, itemID, botID string) error {
 		if why == "" {
 			why = "使用 " + appName
 		}
-		var requester any
+		var requester *string
 		if item.BotID != nil {
-			requester = *item.BotID
+			value := *item.BotID
+			requester = &value
 		}
-		taskID, err := db.SelectOne[string](txCtx,
-			`insert into tasks (
-			   workspace_id, title, body, status, assignee_bot_id, created_by_bot_id, source
-			 ) values (
-			   cast(? as uuid), ?, ?, 'backlog', cast(? as uuid), cast(? as uuid), 'web'
-			 ) returning id::text`,
-			item.WorkspaceID, truncateRunes(strings.TrimSpace(why), 200),
-			"通过待我处理移交给 "+target[0].Name, botID, requester,
-		)
-		if err != nil {
+		task := models.Task{
+			WorkspaceID: item.WorkspaceID, Title: truncateRunes(strings.TrimSpace(why), 200),
+			Body: "通过待我处理移交给 " + target.Name, Status: "backlog",
+			AssigneeBotID: &botID, CreatedByBotID: requester, Source: "web",
+		}
+		if err := model.Create(txCtx, &task); err != nil {
 			return err
 		}
-		_, err = EnqueueBotRun(txCtx, TaskRef{ID: taskID, WorkspaceID: item.WorkspaceID, AssigneeBotID: botID}, "")
+		_, err = EnqueueBotRun(txCtx, TaskRef{ID: task.ID, WorkspaceID: item.WorkspaceID, AssigneeBotID: botID})
 		return err
 	})
+	if err == nil {
+		targetID := botID
+		BroadcastWorkspaceChange(ctx, item.WorkspaceID, "inbox_items", "updated", &targetID, item.TaskID)
+	}
+	return err
 }
 
 func accessSlug(item itemRow) string {
@@ -317,78 +306,57 @@ func approveRoutine(ctx context.Context, item itemRow, proposal map[string]any, 
 	if err != nil || next == nil {
 		return userError(http.StatusUnprocessableEntity, "这个计划之后不会再运行。")
 	}
-	bots, err := db.Select[string](ctx,
-		`select id::text from bots
-		 where workspace_id = cast(? as uuid) and lower(name) = lower(?)
-		 limit 1`,
-		item.WorkspaceID, botName,
-	)
+	bot, err := model.Query[models.Bot]().
+		WhereEq("workspace_id", item.WorkspaceID).
+		WhereRaw("lower(name) = lower(?)", botName).
+		First(ctx)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return userError(http.StatusUnprocessableEntity, "找不到名为“"+botName+"”的 Bot，请修改 Bot 名称。")
+		}
 		return err
 	}
-	if len(bots) == 0 {
-		return userError(http.StatusUnprocessableEntity, "找不到名为“"+botName+"”的 Bot，请修改 Bot 名称。")
-	}
 
-	return db.Transaction(ctx, func(txCtx context.Context) error {
+	err = db.Transaction(ctx, func(txCtx context.Context) error {
 		var editedArg any
 		if edited != nil {
 			editedArg = db.NewJSON(edited)
 		}
-		result, err := db.Exec(txCtx,
-			`update inbox_items i
-			 set status = 'approved', edited_payload = cast(? as jsonb),
-			     decided_via = 'web', decided_at = ?
-			 where i.id = cast(? as uuid)
-			   and i.status = 'pending'
-			   and exists (
-			     select 1 from workspaces w
-			     where w.id = i.workspace_id and w.owner_id = cast(? as uuid)
-			   )`,
-			editedArg, date.Now(txCtx), item.ID, backendauth.UserID(txCtx),
-		)
-		if err != nil {
-			return err
-		}
-		updated, err := result.RowsAffected()
+		updated, err := model.Query[models.InboxItem]().
+			WhereEq("id", item.ID).
+			WhereEq("status", "pending").
+			Update(txCtx, db.Values{
+				"status": "approved", "edited_payload": editedArg,
+				"decided_via": "web", "decided_at": date.Now(txCtx),
+			})
 		if err != nil {
 			return err
 		}
 		if updated == 0 {
 			return userError(http.StatusConflict, "这个事项已经处理过了。")
 		}
-		_, err = db.Exec(txCtx,
-			`insert into routines (
-			   workspace_id, bot_id, name, cron, timezone, prompt, enabled, next_run_at
-			 ) values (
-			   cast(? as uuid), cast(? as uuid), ?, ?, ?, ?, true, ?
-			 )`,
-			item.WorkspaceID, bots[0], name, cronText, timeZone, prompt, *next,
-		)
-		if err != nil {
+		if err := model.Create(txCtx, &models.Routine{
+			WorkspaceID: item.WorkspaceID, BotID: bot.ID, Name: name, Cron: cronText,
+			Timezone: timeZone, Prompt: prompt, Enabled: true, NextRunAt: next,
+		}); err != nil {
 			return userError(http.StatusUnprocessableEntity, "创建例行任务失败，请检查名称、时间和 Bot 设置。")
 		}
 		return nil
 	})
+	if err == nil {
+		botID := bot.ID
+		BroadcastWorkspaceChange(ctx, item.WorkspaceID, "routines", "created", &botID, item.TaskID)
+	}
+	return err
 }
 
-func decide(ctx context.Context, itemID, assignments string, args ...any) error {
-	queryArgs := append(args, date.Now(ctx), itemID, backendauth.UserID(ctx))
-	result, err := db.Exec(ctx,
-		`update inbox_items i
-		 set `+assignments+`, decided_via = 'web', decided_at = ?
-		 where i.id = cast(? as uuid)
-		   and i.status = 'pending'
-		   and exists (
-		     select 1 from workspaces w
-		     where w.id = i.workspace_id and w.owner_id = cast(? as uuid)
-		   )`,
-		queryArgs...,
-	)
-	if err != nil {
-		return err
-	}
-	updated, err := result.RowsAffected()
+func decide(ctx context.Context, itemID string, values db.Values) error {
+	values["decided_via"] = "web"
+	values["decided_at"] = date.Now(ctx)
+	updated, err := model.Query[models.InboxItem]().
+		WhereEq("id", itemID).
+		WhereEq("status", "pending").
+		Update(ctx, values)
 	if err != nil {
 		return err
 	}
@@ -396,6 +364,88 @@ func decide(ctx context.Context, itemID, assignments string, args ...any) error 
 		return userError(http.StatusConflict, "这个事项已经处理过了。")
 	}
 	return nil
+}
+
+func decideAndMaybeResume(ctx context.Context, item itemRow, values db.Values) error {
+	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		if err := decide(txCtx, item.ID, values); err != nil {
+			return err
+		}
+		return resumeWaitingRun(txCtx, item)
+	})
+	if err == nil {
+		BroadcastWorkspaceChange(ctx, item.WorkspaceID, "inbox_items", "updated", item.BotID, item.TaskID)
+	}
+	return err
+}
+
+func resumeWaitingRun(ctx context.Context, item itemRow) error {
+	if item.RunID == nil || *item.RunID == "" || item.TaskID == nil || *item.TaskID == "" ||
+		item.WaitpointTokenID == nil || *item.WaitpointTokenID == "" {
+		return nil
+	}
+	task, err := model.Find[models.Task](ctx, *item.TaskID)
+	if err != nil || task.AssigneeBotID == nil {
+		return err
+	}
+	jobID, err := EnqueueBotResume(ctx, TaskRef{
+		ID: *item.TaskID, WorkspaceID: task.WorkspaceID, AssigneeBotID: *task.AssigneeBotID,
+	}, item.ID)
+	if err != nil {
+		return err
+	}
+	if jobID == "" {
+		return errors.New("无法重新排队已决定的后台任务")
+	}
+	if _, err := model.Query[models.Run]().
+		WhereEq("id", *item.RunID).
+		WhereEq("status", "waiting").
+		Update(ctx, db.Values{"status": "queued", "job_id": jobID, "error": nil, "ended_at": nil}); err != nil {
+		return err
+	}
+	if _, err := model.Query[models.Task]().
+		WhereEq("id", *item.TaskID).
+		WhereEq("status", "waiting_on_me").
+		Update(ctx, db.Values{"status": "doing"}); err != nil {
+		return err
+	}
+	if err := model.Update(ctx, &models.Bot{ID: *task.AssigneeBotID},
+		db.Values{"status": "working", "status_detail": "正在继续处理…", "last_active_at": date.Now(ctx)}); err != nil {
+		return err
+	}
+	_, err = model.Query[models.InboxItem]().WhereEq("id", item.ID).Update(ctx, db.Values{"resume_job_id": jobID})
+	return err
+}
+
+func ExpireStaleInbox(ctx context.Context) (int, error) {
+	items, err := model.Query[models.InboxItem]().
+		WhereEq("status", "pending").
+		WhereLt("created_at", date.Now(ctx).Add(-approvalLifetime)).
+		Oldest("created_at").
+		Limit(100).
+		Get(ctx)
+	if err != nil {
+		return 0, err
+	}
+	expired := 0
+	for _, item := range items {
+		err := db.Transaction(ctx, func(txCtx context.Context) error {
+			changed, err := model.Query[models.InboxItem]().
+				WhereEq("id", item.ID).
+				WhereEq("status", "pending").
+				Update(txCtx, db.Values{"status": "expired"})
+			if err != nil || changed == 0 {
+				return err
+			}
+			expired++
+			return resumeWaitingRun(txCtx, item)
+		})
+		if err != nil {
+			return expired, err
+		}
+		BroadcastWorkspaceChange(ctx, item.WorkspaceID, "inbox_items", "expired", item.BotID, item.TaskID)
+	}
+	return expired, nil
 }
 
 func applyEdits(input map[string]any, edits []map[string]string) (map[string]any, error) {

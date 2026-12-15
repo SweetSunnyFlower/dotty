@@ -1,6 +1,7 @@
 'use client';
 
-import { useState, useTransition } from 'react';
+import { useState } from 'react';
+import { router } from '@inertiajs/react';
 import {
     ArrowRight,
     Check,
@@ -16,15 +17,6 @@ import {
     X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import {
-    answerQuestion,
-    declineAppAccess,
-    decideApproval,
-    grantAppAccess,
-    handOffForApp,
-    skipQuestion,
-} from '@/app/(routes)/workspace/inbox-actions';
-import { connectToolkit } from '@/app/(routes)/workspace/connector-actions';
 import { editableKeys, formatArg, isEditableAction, type PreviewCall, type PrPreview } from '@/lib/approvals/describe';
 import { cn } from '@/lib/utils';
 import type { Bot, InboxItem } from '@/lib/office/types';
@@ -74,16 +66,29 @@ function Shell({ bot, label, title, children }: { bot: Bot; label: string; title
 }
 
 function useDecision(onDone: () => void) {
-    const { refreshOffice } = useOffice();
-    const [pending, startTransition] = useTransition();
-    const run = (action: () => Promise<{ ok: true } | { ok: false; error: string }>, success: string) =>
-        startTransition(async () => {
-            const res = await action();
-            if (!res.ok) return void toast.error('操作失败', { description: res.error });
-            toast.success(success);
-            onDone();
-            void refreshOffice();
+    const { snapshot } = useOffice();
+    const [pending, setPending] = useState(false);
+    const run = (
+        itemId: string,
+        path: string,
+        body: Record<string, string | Array<Record<string, string>>>,
+        success: string,
+    ) => {
+        setPending(true);
+        router.post(`/workspace/${snapshot.workspace.id}/inbox/${itemId}/${path}`, body, {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(success);
+                onDone();
+            },
+            onError: (errors) => {
+                const first = Object.values(errors)[0];
+                toast.error('操作失败', { description: first ? String(first) : '请稍后重试。' });
+            },
+            onFinish: () => setPending(false),
         });
+    };
     return { pending, run };
 }
 
@@ -100,7 +105,9 @@ function ApprovalCard({ item, bot, onDone }: { item: InboxItem; bot: Bot; onDone
         if (!canEdit) return decideInbox(item, 'approve');
         const changed = edits.some((e) => Object.keys(e).length > 0);
         run(
-            () => decideApproval(item.id, 'approve', changed ? { edits } : {}),
+            item.id,
+            'approval',
+            { decision: 'approve', ...(changed ? { edits } : {}) },
             item.action === 'create_routine'
                 ? '例行任务已创建，可在“例行任务”中查看'
                 : item.action === 'merge'
@@ -110,7 +117,7 @@ function ApprovalCard({ item, bot, onDone }: { item: InboxItem; bot: Bot; onDone
     };
     const reject = () => {
         if (!canEdit) return decideInbox(item, 'skip');
-        run(() => decideApproval(item.id, 'reject'), `${bot.name} 已取消该操作`);
+        run(item.id, 'approval', { decision: 'reject' }, `${bot.name} 已取消该操作`);
     };
 
     return (
@@ -298,32 +305,27 @@ function CallPreview({
  * the app isn't connected — connect it first. Only these buttons change access; the bot just asks.
  */
 function AccessCard({ item, bot, onDone }: { item: InboxItem; bot: Bot; onDone: () => void }) {
-    const { canEdit, decideInbox, openSettings, snapshot } = useOffice();
+    const { canEdit, decideInbox, openSettings } = useOffice();
     const { pending, run } = useDecision(onDone);
-    const [connecting, setConnecting] = useState(false);
     const access = item.access;
     if (!access) return null;
     const app = access.appName;
 
     const give = () => {
         if (!canEdit) return decideInbox(item, 'approve');
-        run(() => grantAppAccess(item.id), `${bot.name} 现在可以使用 ${app}`);
+        run(item.id, 'access/grant', {}, `${bot.name} 现在可以使用 ${app}`);
     };
     const handTo = (holder: { id: string; name: string }) => {
         if (!canEdit) return decideInbox(item, 'skip');
-        run(() => handOffForApp(item.id, holder.id), `已交给 ${holder.name}`);
+        run(item.id, 'access/handoff', { botId: holder.id }, `已交给 ${holder.name}`);
     };
     const decline = () => {
         if (!canEdit) return decideInbox(item, 'skip');
-        run(() => declineAppAccess(item.id), `${bot.name} 将在没有 ${app} 的情况下继续`);
+        run(item.id, 'access/decline', {}, `${bot.name} 将在没有 ${app} 的情况下继续`);
     };
-    const connect = async () => {
+    const connect = () => {
         if (!canEdit) return;
-        setConnecting(true);
-        const res = await connectToolkit(snapshot.workspace.id, access.app);
-        if (res.ok) return window.location.assign(res.redirectUrl); // comes back here; then "Give access"
-        setConnecting(false);
-        toast.error(`连接 ${app} 失败`, { description: res.error });
+        toast.info('连接器尚未迁移', { description: `请在设置中配置 GitHub App，然后再授予 ${app} 权限。` });
         openSettings('connectors');
     };
 
@@ -365,12 +367,11 @@ function AccessCard({ item, bot, onDone }: { item: InboxItem; bot: Bot; onDone: 
                     <>
                         <button
                             type="button"
-                            disabled={pending || connecting}
+                            disabled={pending}
                             onClick={connect}
                             className="fn-pill border-ink bg-ink text-panel hover:bg-ink/85"
                         >
-                            {connecting ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />}{' '}
-                            连接 {app}
+                            <Plug className="size-3.5" /> 连接 {app}
                         </button>
                         <button
                             type="button"
@@ -407,7 +408,7 @@ function QuestionCard({
     const [answer, setAnswer] = useState('');
     const skip = () => {
         if (!canEdit) return decideInbox(item, 'skip');
-        run(() => skipQuestion(item.id), `${bot.name} 将在没有答复的情况下继续`);
+        run(item.id, 'skip', {}, `${bot.name} 将在没有答复的情况下继续`);
     };
 
     return (
@@ -418,7 +419,8 @@ function QuestionCard({
                     className="mt-2 flex items-end gap-2"
                     onSubmit={(e) => {
                         e.preventDefault();
-                        if (answer.trim()) run(() => answerQuestion(item.id, answer), `答复已发送给 ${bot.name}`);
+                        if (answer.trim())
+                            run(item.id, 'answer', { answer: answer.trim() }, `答复已发送给 ${bot.name}`);
                     }}
                 >
                     <Textarea

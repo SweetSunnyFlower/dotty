@@ -1,20 +1,25 @@
 package tasks
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"go.laravel.com/auth"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
 	"app/actions"
+	"app/models"
+	"app/policies"
 	"app/support/api"
-	"app/support/backendauth"
 )
 
 const maxTreeDepth = 3
@@ -44,31 +49,6 @@ type ThreadItem struct {
 	Text   string    `json:"text"`
 }
 
-type taskRow struct {
-	ID             string                   `db:"id"`
-	WorkspaceID    string                   `db:"workspace_id"`
-	Title          string                   `db:"title"`
-	Body           string                   `db:"body"`
-	Status         string                   `db:"status"`
-	Source         string                   `db:"source"`
-	Depth          int                      `db:"depth"`
-	AssigneeBotID  *string                  `db:"assignee_bot_id"`
-	CreatedByBotID *string                  `db:"created_by_bot_id"`
-	ParentTaskID   *string                  `db:"parent_task_id"`
-	Result         *db.JSON[map[string]any] `db:"result"`
-	CreatedAt      time.Time                `db:"created_at"`
-	UpdatedAt      time.Time                `db:"updated_at"`
-}
-
-type activityRow struct {
-	ID        string    `db:"id"`
-	BotID     *string   `db:"bot_id"`
-	TaskID    *string   `db:"task_id"`
-	Type      string    `db:"type"`
-	Summary   string    `db:"summary"`
-	CreatedAt time.Time `db:"created_at"`
-}
-
 type messageRow struct {
 	ID        string                 `db:"id"`
 	BotID     string                 `db:"bot_id"`
@@ -93,36 +73,41 @@ func (f *StatusInput) Rules() validation.Rules {
 }
 
 func Show(r *web.Request) *web.Response {
-	taskID := r.PathValue("task")
-	userID := backendauth.UserID(r)
-	root, err := db.Select[taskRow](r, taskSelect+`
-		where t.id = cast(? as uuid)
-		  and exists (
-		    select 1 from workspaces w
-		    where w.id = t.workspace_id and w.owner_id = cast(? as uuid)
-		  )`,
-		taskID, userID,
-	)
+	payload, err := LoadDetail(r, r.PathValue("task"))
 	if err != nil {
+		if db.IsNotFound(err) || isDenied(err) {
+			return api.RequestError(r, http.StatusNotFound, "任务不存在，或者你没有访问权限。", "")
+		}
 		return web.Fail(err)
 	}
-	if len(root) == 0 {
-		return api.Error(http.StatusNotFound, "任务不存在，或者你没有访问权限。")
+	return web.JSON(payload)
+}
+
+func LoadDetail(ctx context.Context, taskID string) (map[string]any, error) {
+	if _, err := uuid.Parse(taskID); err != nil {
+		return nil, &db.NotFoundError{Table: "tasks"}
+	}
+	root, err := model.Find[models.Task](ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	workspace, err := actions.WorkspaceByID(ctx, root.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := auth.Authorize(ctx, policies.ViewWorkspace(workspace)); err != nil {
+		return nil, err
 	}
 
-	tree := []taskRow{root[0]}
-	frontier := []string{root[0].ID}
+	tree := []models.Task{root}
+	frontier := []string{root.ID}
 	for level := 0; level < maxTreeDepth && len(frontier) > 0; level++ {
-		children, err := db.Select[taskRow](r, taskSelect+`
-			where t.parent_task_id in (?)
-			  and exists (
-			    select 1 from workspaces w
-			    where w.id = t.workspace_id and w.owner_id = cast(? as uuid)
-			  )`,
-			db.In(frontier), userID,
-		)
+		children, err := model.Query[models.Task]().
+			WhereEq("workspace_id", root.WorkspaceID).
+			WhereIn("parent_task_id", frontier).
+			Get(ctx)
 		if err != nil {
-			return web.Fail(err)
+			return nil, err
 		}
 		if len(children) == 0 {
 			break
@@ -139,21 +124,18 @@ func Show(r *web.Request) *web.Response {
 		ids = append(ids, task.ID)
 	}
 
-	activityRows, err := db.Select[activityRow](r,
-		`select id::text, bot_id::text, task_id::text, type, summary, created_at
-		 from activity
-		 where task_id in (?)
-		 order by created_at asc
-		 limit 300`,
-		db.In(ids),
-	)
+	activityRows, err := model.Query[models.Activity]().
+		WhereIn("task_id", ids).
+		Oldest("created_at").
+		Limit(300).
+		Get(ctx)
 	if err != nil {
-		return web.Fail(err)
+		return nil, err
 	}
 
-	messages, err := loadReports(r, root[0].WorkspaceID, ids)
+	messages, err := loadReports(ctx, root.WorkspaceID, ids)
 	if err != nil {
-		return web.Fail(err)
+		return nil, err
 	}
 
 	thread := make([]ThreadItem, 0, len(activityRows)+len(messages))
@@ -181,7 +163,7 @@ func Show(r *web.Request) *web.Response {
 			ID:     row.ID,
 			At:     row.CreatedAt,
 			BotID:  &botID,
-			TaskID: taskIDFromUIID(row.UIID, root[0].ID),
+			TaskID: taskIDFromUIID(row.UIID, root.ID),
 			Text:   strings.Join(texts, "\n"),
 		})
 	}
@@ -190,20 +172,17 @@ func Show(r *web.Request) *web.Response {
 	})
 
 	var parent *Detail
-	if root[0].ParentTaskID != nil {
-		parents, err := db.Select[taskRow](r, taskSelect+`
-			where t.id = cast(? as uuid)
-			  and exists (
-			    select 1 from workspaces w
-			    where w.id = t.workspace_id and w.owner_id = cast(? as uuid)
-			  )`,
-			*root[0].ParentTaskID, userID,
-		)
+	if root.ParentTaskID != nil {
+		parentTask, err := model.Query[models.Task]().
+			WhereEq("id", *root.ParentTaskID).
+			WhereEq("workspace_id", root.WorkspaceID).
+			First(ctx)
 		if err != nil {
-			return web.Fail(err)
-		}
-		if len(parents) > 0 {
-			view := toDetail(parents[0])
+			if !db.IsNotFound(err) {
+				return nil, err
+			}
+		} else {
+			view := toDetail(parentTask)
 			parent = &view
 		}
 	}
@@ -213,13 +192,18 @@ func Show(r *web.Request) *web.Response {
 		subtasks = append(subtasks, toDetail(task))
 	}
 
-	return web.JSON(map[string]any{
+	return map[string]any{
 		"ok":       true,
-		"task":     toDetail(root[0]),
+		"task":     toDetail(root),
 		"subtasks": subtasks,
 		"parent":   parent,
 		"thread":   thread,
-	})
+	}, nil
+}
+
+func isDenied(err error) bool {
+	_, denied := errors.AsType[*auth.Denial](err)
+	return denied
 }
 
 func UpdateStatus(r *web.Request) *web.Response {
@@ -227,66 +211,112 @@ func UpdateStatus(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	result, err := db.Exec(r,
-		`update tasks t
-		 set status = cast(? as task_status)
-		 where t.id = cast(? as uuid)
-		   and exists (
-		     select 1 from workspaces w
-		     where w.id = t.workspace_id and w.owner_id = cast(? as uuid)
-		   )`,
-		form.Status, r.PathValue("task"), backendauth.UserID(r),
-	)
+	taskID := r.PathValue("task")
+	if form.Status == "doing" || form.Status == "waiting_on_me" {
+		return api.RequestError(r, http.StatusUnprocessableEntity, "“进行中”和“待我处理”由 Bot 和审批流程自动维护。", "")
+	}
+	if _, err := uuid.Parse(taskID); err != nil {
+		return api.RequestError(r, http.StatusNotFound, "任务不存在，或者你没有访问权限。", "")
+	}
+	task, err := model.Find[models.Task](r, taskID)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "任务不存在，或者你没有访问权限。", "")
+		}
+		return web.Fail(err)
+	}
+	workspace, err := actions.WorkspaceByID(r, task.WorkspaceID)
 	if err != nil {
 		return web.Fail(err)
 	}
-	updated, err := result.RowsAffected()
+	if err := auth.Authorize(r, policies.ManageWorkspace(workspace)); err != nil {
+		return api.RequestError(r, http.StatusNotFound, "任务不存在，或者你没有访问权限。", "")
+	}
+	current := task.Status
+	active, err := model.Query[models.Run]().
+		WhereEq("task_id", task.ID).
+		WhereIn("status", []string{"queued", "running", "waiting"}).
+		Exists(r)
 	if err != nil {
 		return web.Fail(err)
 	}
-	if updated == 0 {
-		return api.Error(http.StatusNotFound, "任务不存在，或者你没有访问权限。")
+	if active {
+		return api.RequestError(r, http.StatusConflict, "任务仍在处理中，请等待 Bot 完成或使用重试操作。", "")
 	}
-	return api.OK()
+
+	switch form.Status {
+	case "done":
+		if current == "done" {
+			return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
+		}
+		if current == "waiting_on_me" {
+			return api.RequestError(r, http.StatusConflict, "请先在“待我处理”中处理审批或问题。", "")
+		}
+		if err := model.Update(r, &task, db.Values{"status": "done"}); err != nil {
+			return web.Fail(err)
+		}
+		actions.BroadcastWorkspaceChange(r, task.WorkspaceID, "tasks", "updated", task.AssigneeBotID, &task.ID)
+		return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
+	case "backlog":
+		if current == "backlog" {
+			return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
+		}
+		if current == "waiting_on_me" {
+			return api.RequestError(r, http.StatusConflict, "请先在“待我处理”中处理审批或问题。", "")
+		}
+		ok, err := actions.RetryTask(r, taskID)
+		if err != nil {
+			return api.RequestError(r, http.StatusUnprocessableEntity, err.Error(), "")
+		}
+		if !ok {
+			return api.RequestError(r, http.StatusServiceUnavailable, "后台任务队列尚未启用。", "")
+		}
+		return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
+	default:
+		return api.RequestError(r, http.StatusUnprocessableEntity, "任务状态无效。", "")
+	}
 }
 
 func Retry(r *web.Request) *web.Response {
 	ok, err := actions.RetryTask(r, r.PathValue("task"))
 	if err != nil {
-		return api.Error(http.StatusUnprocessableEntity, err.Error())
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "任务不存在，或者你没有访问权限。", "")
+		}
+		if _, denied := errors.AsType[*auth.Denial](err); denied {
+			return api.RequestError(r, http.StatusNotFound, "任务不存在，或者你没有访问权限。", "")
+		}
+		return api.RequestError(r, http.StatusUnprocessableEntity, err.Error(), "")
 	}
 	if !ok {
-		return api.Error(http.StatusServiceUnavailable, "后台任务队列尚未启用。")
+		return api.RequestError(r, http.StatusServiceUnavailable, "后台任务队列尚未启用。", "")
 	}
-	return api.OK()
+	return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
 }
 
-const taskSelect = `
-	select t.id::text, t.workspace_id::text, t.title, t.body, t.status::text, t.source::text,
-	       t.depth, t.assignee_bot_id::text, t.created_by_bot_id::text,
-	       t.parent_task_id::text, t.result, t.created_at, t.updated_at
-	from tasks t`
-
-func loadReports(r *web.Request, workspaceID string, ids []string) ([]messageRow, error) {
+func loadReports(ctx context.Context, workspaceID string, ids []string) ([]messageRow, error) {
 	if len(ids) == 0 {
 		return []messageRow{}, nil
 	}
-	conditions := make([]string, 0, len(ids))
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, workspaceID)
-	for _, id := range ids {
-		conditions = append(conditions, "ui_id like ?")
-		args = append(args, "task-"+id+"-%")
-	}
-	query := `select id::text, bot_id::text, ui_id, parts, created_at
-		from messages
-		where workspace_id = cast(? as uuid) and (` + strings.Join(conditions, " or ") + `)
-		order by created_at asc
-		limit 100`
-	return db.Select[messageRow](r, query, args...)
+	return db.Table("messages").
+		WhereEq("workspace_id", workspaceID).
+		WhereGroup(func(q *db.Query) *db.Query {
+			for index, id := range ids {
+				pattern := "task-" + id + "-%"
+				if index == 0 {
+					q = q.WhereLike("ui_id", pattern, false)
+				} else {
+					q = q.OrWhereLike("ui_id", pattern, false)
+				}
+			}
+			return q
+		}).
+		OrderBy("created_at").
+		Limit(100).
+		Get[messageRow](ctx)
 }
 
-func toDetail(row taskRow) Detail {
+func toDetail(row models.Task) Detail {
 	return Detail{
 		ID:             row.ID,
 		Title:          row.Title,

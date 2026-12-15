@@ -1,9 +1,9 @@
 'use client';
 
-import { useMemo, useState, useTransition } from 'react';
+import { useMemo, useState } from 'react';
+import { router, useForm } from '@inertiajs/react';
 import { toast } from 'sonner';
 import { Loader2, Play, Trash2 } from 'lucide-react';
-import { deleteRoutine, runRoutineNow, saveRoutine } from '@/app/(routes)/workspace/routine-actions';
 import { useOffice } from '@/components/office/office-provider';
 import {
     Field,
@@ -31,6 +31,7 @@ import {
 } from '@/lib/routines/schedule';
 import { cn } from '@/lib/utils';
 import {
+    ConfirmDeleteBar,
     DialogBody,
     errorClass,
     FnSelect,
@@ -60,7 +61,7 @@ function timeZones(): string[] {
 
 /** Create or edit a routine: a bot runs a prompt on a schedule (each run is a task on the board). */
 export function RoutineDialog({ routineId, botId }: { routineId?: string; botId?: string }) {
-    const { snapshot, botById, departmentById, openEditor, refreshOffice } = useOffice();
+    const { snapshot, botById, departmentById, openEditor } = useOffice();
     const routine = routineId ? snapshot.routines.find((r) => r.id === routineId) : undefined;
 
     const defaultBot = botId ?? snapshot.bots.find((b) => b.role !== 'head')?.id ?? snapshot.bots[0]?.id ?? '';
@@ -75,7 +76,9 @@ export function RoutineDialog({ routineId, botId }: { routineId?: string; botId?
     const [enabled, setEnabled] = useState(routine?.enabled ?? true);
     const [errors, setErrors] = useState<Record<string, string>>({});
     const [confirmDelete, setConfirmDelete] = useState(false);
-    const [pending, startTransition] = useTransition();
+    const form = useForm({ name: '', botId: '', cron: '', timezone: '', prompt: '', enabled: true });
+    const [action, setAction] = useState<'run' | 'delete' | null>(null);
+    const pending = form.processing || action !== null;
 
     const zones = useMemo(() => timeZones(), []);
     const cron = toCron(schedule);
@@ -114,44 +117,74 @@ export function RoutineDialog({ routineId, botId }: { routineId?: string; botId?
         e.preventDefault();
         const parsed = routineSchema.safeParse({ name, botId: bot, cron, timezone, prompt, enabled });
         if (!parsed.success) return setErrors(fieldErrors(parsed.error));
-        startTransition(async () => {
-            const res = await saveRoutine(snapshot.workspace.id, routineId ?? null, parsed.data);
-            if (!res.ok) {
-                toast.error(routine ? '保存例行任务失败' : '添加例行任务失败', { description: res.error });
-                return setErrors({ ...res.fieldErrors, form: res.error });
-            }
-            toast.success(routine ? `${parsed.data.name} 已保存` : `${parsed.data.name} 已添加`, {
-                description:
-                    enabled && nextLabel
-                        ? `下次运行：${nextLabel}`
-                        : enabled
-                          ? undefined
-                          : '当前已关闭，启用后才会运行。',
-            });
-            close();
-            void refreshOffice();
-        });
+        setErrors({});
+        form.transform(() => parsed.data);
+        const options = {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(routine ? `${parsed.data.name} 已保存` : `${parsed.data.name} 已添加`, {
+                    description:
+                        enabled && nextLabel
+                            ? `下次运行：${nextLabel}`
+                            : enabled
+                              ? undefined
+                              : '当前已关闭，启用后才会运行。',
+                });
+                close();
+            },
+            onError: (serverErrors: Record<string, string | string[] | undefined>) => {
+                const nextErrors = Object.fromEntries(
+                    Object.entries(serverErrors).map(([key, value]) => [key, String(value ?? '')]),
+                );
+                const first = Object.values(nextErrors).find(Boolean);
+                if (first) toast.error(routine ? '保存例行任务失败' : '添加例行任务失败', { description: first });
+                setErrors(nextErrors);
+            },
+        };
+        if (routineId) form.patch(`/workspace/${snapshot.workspace.id}/routines/${routineId}`, options);
+        else form.post(`/workspace/${snapshot.workspace.id}/routines`, options);
     };
 
-    const runNow = () =>
-        startTransition(async () => {
-            if (!routineId) return;
-            const res = await runRoutineNow(routineId);
-            if (!res.ok) return void toast.error('运行失败', { description: res.error });
-            toast.success(`${botById.get(bot)?.name ?? 'Bot'} 已开始处理`);
-            close();
-            void refreshOffice();
-        });
+    const runNow = () => {
+        if (!routineId) return;
+        setAction('run');
+        router.post(
+            `/workspace/${snapshot.workspace.id}/routines/${routineId}/run`,
+            {},
+            {
+                preserveState: true,
+                preserveScroll: true,
+                onSuccess: () => {
+                    toast.success(`${botById.get(bot)?.name ?? 'Bot'} 已开始处理`);
+                    close();
+                },
+                onError: (errors) => {
+                    const first = Object.values(errors)[0];
+                    toast.error('运行失败', { description: first ? String(first) : '请稍后重试。' });
+                },
+                onFinish: () => setAction(null),
+            },
+        );
+    };
 
-    const remove = () =>
-        startTransition(async () => {
-            if (!routineId) return;
-            const res = await deleteRoutine(routineId);
-            if (!res.ok) return void toast.error('删除例行任务失败', { description: res.error });
-            toast.success(`${routine?.name ?? '例行任务'} 已删除`);
-            close();
-            void refreshOffice();
+    const remove = () => {
+        if (!routineId) return;
+        setAction('delete');
+        router.delete(`/workspace/${snapshot.workspace.id}/routines/${routineId}`, {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(`${routine?.name ?? '例行任务'} 已删除`);
+                close();
+            },
+            onError: (errors) => {
+                const first = Object.values(errors)[0];
+                toast.error('删除例行任务失败', { description: first ? String(first) : '请稍后重试。' });
+            },
+            onFinish: () => setAction(null),
         });
+    };
 
     return (
         <TeamDialog
@@ -376,20 +409,25 @@ export function RoutineDialog({ routineId, botId }: { routineId?: string; botId?
                         </>
                     )}
                     {confirmDelete && (
-                        <span className="flex items-center gap-2 text-[13px]">
-                            确定删除 {routine?.name}？过去的运行记录会保留在任务看板中。
-                            <button
-                                type="button"
-                                disabled={pending}
-                                className="fn-pill border-[#b5473f] bg-[#dd6d62] text-white"
-                                onClick={remove}
-                            >
-                                确认删除
-                            </button>
-                            <button type="button" className="fn-pill" onClick={() => setConfirmDelete(false)}>
-                                保留
-                            </button>
-                        </span>
+                        <ConfirmDeleteBar
+                            actions={
+                                <>
+                                    <button
+                                        type="button"
+                                        disabled={pending}
+                                        className="fn-pill border-[#b5473f] bg-[#dd6d62] text-white"
+                                        onClick={remove}
+                                    >
+                                        确认删除
+                                    </button>
+                                    <button type="button" className="fn-pill" onClick={() => setConfirmDelete(false)}>
+                                        保留
+                                    </button>
+                                </>
+                            }
+                        >
+                            确定删除 <strong>{routine?.name}</strong>？过去的运行记录会保留在任务看板中。
+                        </ConfirmDeleteBar>
                     )}
                     <div className="ml-auto flex gap-2">
                         <button type="button" className="fn-sticker h-10" onClick={close}>

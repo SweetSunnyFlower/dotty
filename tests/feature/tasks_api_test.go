@@ -74,4 +74,55 @@ func TestTaskEndpointsHideOtherWorkspaces(t *testing.T) {
 	signed(client, otherID, http.MethodPatch, statusURI).
 		PatchJSON(statusURI, map[string]any{"status": "done"}).
 		AssertNotFound()
+	retryURI := "/api/v1/tasks/" + taskID + "/retry"
+	signed(client, otherID, http.MethodPost, retryURI).
+		PostJSON(retryURI, map[string]any{}).
+		AssertNotFound()
+}
+
+func TestManualTaskStatusChangesRespectWorkerState(t *testing.T) {
+	client := newBackendClient(t)
+	userID := createUser(t, client, "task-state@example.com")
+	workspaceID := createWorkspace(t, client, userID, "状态办公室")
+	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
+	botID := createBot(t, client, workspaceID, departmentID, "研究员")
+	taskID := createTask(t, client, workspaceID, botID, "手动任务", "backlog", "")
+	uri := "/api/v1/tasks/" + taskID + "/status"
+	request := signed(client, userID, http.MethodPatch, uri)
+
+	request.PatchJSON(uri, map[string]any{"status": "doing"}).AssertUnprocessable()
+	request.PatchJSON(uri, map[string]any{"status": "waiting_on_me"}).AssertUnprocessable()
+	request.PatchJSON(uri, map[string]any{"status": "done"}).AssertOK()
+	status, err := db.SelectOne[string](client.Context(),
+		`select status::text from tasks where id = cast(? as uuid)`, taskID)
+	if err != nil || status != "done" {
+		t.Fatalf("task status=%q err=%v", status, err)
+	}
+
+	request.PatchJSON(uri, map[string]any{"status": "backlog"}).AssertOK()
+	status, err = db.SelectOne[string](client.Context(),
+		`select status::text from tasks where id = cast(? as uuid)`, taskID)
+	if err != nil || status != "backlog" {
+		t.Fatalf("reopened task status=%q err=%v", status, err)
+	}
+	jobs, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from jobs
+		 where payload::jsonb->>'job' = 'agents.run'
+		   and payload::jsonb->'data'->>'taskId' = ?`, taskID)
+	if err != nil || jobs != 1 {
+		t.Fatalf("reopened task jobs=%d err=%v", jobs, err)
+	}
+
+	activeID := createTask(t, client, workspaceID, botID, "运行中任务", "doing", "")
+	if _, err := db.Exec(client.Context(),
+		`insert into runs (workspace_id, task_id, bot_id, job_id, status, started_at)
+		 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), gen_random_uuid()::text, 'running', now())`,
+		workspaceID, activeID, botID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	activeURI := "/api/v1/tasks/" + activeID + "/status"
+	active := signed(client, userID, http.MethodPatch, activeURI)
+	active.PatchJSON(activeURI, map[string]any{"status": "done"}).AssertStatus(http.StatusConflict)
+	active.PatchJSON(activeURI, map[string]any{"status": "backlog"}).AssertStatus(http.StatusConflict)
 }

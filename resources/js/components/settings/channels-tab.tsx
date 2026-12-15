@@ -1,43 +1,66 @@
 'use client';
 
-import { useState, useTransition } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ExternalLink, Loader2, MessageCircle, Send, Unplug } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
+import { router, useForm, usePage } from '@inertiajs/react';
+import { Check, Loader2, MessageCircle, MessagesSquare, Send, Unplug, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
-import {
-    createTelegramLink,
-    getChannels,
-    unlinkChannel,
-    type ChannelStatus,
-} from '@/app/(routes)/workspace/channel-actions';
 import { useOffice } from '@/components/office/office-provider';
-import { cn } from '@/lib/utils';
+import { Input } from '@/components/ui/input';
 import { LoadingLabel, Skeleton } from '@/components/ui/skeleton';
+import { inputClass, labelClass } from '@/components/team/form-bits';
+import { cn } from '@/lib/utils';
+import type { ChannelProvider, ChannelState, ChannelStatus } from '@/lib/office/types';
 
-/**
- * Settings → Channels: talk to your bots from Telegram and Slack. Messages go to the Head (or
- * "@Bot name …"); Waiting on me items arrive there with buttons; reports on tasks you sent come back.
- */
+interface ChannelMeta {
+    id: ChannelProvider;
+    name: string;
+    icon: LucideIcon;
+    color: string;
+    description: string;
+    setup: string;
+    urlPlaceholder: string;
+    secret?: { label: string; placeholder: string };
+}
+
+const CHANNELS: ChannelMeta[] = [
+    {
+        id: 'wecom',
+        name: '企业微信',
+        icon: MessagesSquare,
+        color: '#2f7cf6',
+        description: '将任务进展、审批待办和完成报告推送到企业微信群。',
+        setup: '在企业微信群中打开「群设置 → 群机器人 → 添加机器人」，然后复制 Webhook 地址。',
+        urlPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+    },
+    {
+        id: 'dingtalk',
+        name: '钉钉',
+        icon: Send,
+        color: '#1677ff',
+        description: '将任务进展、审批待办和完成报告推送到钉钉群。',
+        setup: '在钉钉群中打开「群设置 → 机器人 → 添加自定义机器人」，复制 Webhook 地址；开启加签时同时填写 SEC 密钥。',
+        urlPlaceholder: 'https://oapi.dingtalk.com/robot/send?access_token=...',
+        secret: { label: '加签密钥（可选）', placeholder: 'SEC...' },
+    },
+    {
+        id: 'feishu',
+        name: '飞书',
+        icon: MessageCircle,
+        color: '#3370ff',
+        description: '将任务进展、审批待办和完成报告推送到飞书群。',
+        setup: '在飞书群中打开「群设置 → 群机器人 → 添加自定义机器人」，复制 Webhook 地址；开启签名校验时同时填写签名密钥。',
+        urlPlaceholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+        secret: { label: '签名密钥（可选）', placeholder: '复制飞书机器人的签名密钥' },
+    },
+];
+
+/** Settings → Channels: push task reports and waiting-on-me reminders to Chinese group robots. */
 export function ChannelsTab() {
     const { snapshot } = useOffice();
     const workspaceId = snapshot.workspace.id;
-    const queryClient = useQueryClient();
-    const [waitingForTelegram, setWaitingForTelegram] = useState(false);
+    const data = usePage<{ channels?: ChannelStatus }>().props.channels;
 
-    const { data, isPending, error } = useQuery({
-        queryKey: ['channels', workspaceId],
-        queryFn: async () => {
-            const res = await getChannels(workspaceId);
-            if (!res.ok) throw new Error(res.error);
-            return res.status;
-        },
-        staleTime: 15_000,
-        // While the user is pressing Start in Telegram, check every few seconds until it's linked.
-        refetchInterval: (q) => (waitingForTelegram && !q.state.data?.telegram.linked ? 3000 : false),
-    });
-    const refresh = () => queryClient.invalidateQueries({ queryKey: ['channels', workspaceId] });
-
-    if (isPending) {
+    if (!data) {
         return (
             <div className="flex flex-col gap-4 px-6 py-5" aria-busy="true">
                 <LoadingLabel>正在加载渠道…</LoadingLabel>
@@ -46,204 +69,262 @@ export function ChannelsTab() {
                     <Skeleton className="h-3 w-full" />
                     <Skeleton className="h-3 w-3/4" />
                 </div>
-                {[0, 1].map((i) => (
+                {[0, 1, 2].map((i) => (
                     <div key={i} className="flex items-center gap-3 rounded-[12px] border-2 border-ink/15 p-4">
                         <Skeleton className="size-10 shrink-0 rounded-[10px]" />
                         <span className="flex flex-1 flex-col gap-1.5">
                             <Skeleton className="h-4 w-24" />
                             <Skeleton className="h-3 w-2/3" />
                         </span>
-                        <Skeleton className="h-8 w-36 rounded-full" />
+                        <Skeleton className="h-8 w-24 rounded-full" />
                     </div>
                 ))}
             </div>
         );
     }
-    if (error || !data) return <p className="p-6 text-[13px] text-[#b5473f]">{error?.message ?? '无法加载渠道。'}</p>;
-
     return (
-        <div className="flex min-h-0 flex-col gap-4 overflow-y-auto px-6 py-5">
+        <div className="flex min-h-0 flex-col gap-4 overflow-y-auto px-4 py-5 sm:px-6">
             <div>
                 <h3 className="text-[17px] font-extrabold">渠道</h3>
-                <p className="text-[13px] text-ink-muted">
-                    可以直接在手机上联系 Bot。普通消息会发送给总控 Bot；以 @ 加上 Bot 名称开头，可以和指定 Bot
-                    对话。审批、问题和任务报告都会回到这里。
+                <p className="text-[13px] leading-snug text-ink-muted">
+                    将任务进展、审批待办、提问和完成报告推送到企业微信、钉钉或飞书群。无需公网回调地址，配置后可直接发送测试消息。
                 </p>
             </div>
-            {!data.stateReady && (
-                <SetupNote>
-                    请将数据库连接字符串 <Code>DATABASE_URL</Code> 添加到 <Code>.env</Code> 并重启服务，渠道状态保存在
-                    PostgreSQL 中。
-                </SetupNote>
-            )}
-            <TelegramCard
-                status={data}
-                workspaceId={workspaceId}
-                onLinkStarted={() => setWaitingForTelegram(true)}
-                onChanged={refresh}
-            />
-            <SlackCard status={data} workspaceId={workspaceId} onChanged={refresh} />
+            <div className="flex flex-col gap-3">
+                {CHANNELS.map((channel) => (
+                    <ChannelCard
+                        key={channel.id}
+                        meta={channel}
+                        status={data.channels[channel.id]}
+                        workspaceId={workspaceId}
+                    />
+                ))}
+            </div>
         </div>
     );
 }
 
-function TelegramCard({
-    status,
-    workspaceId,
-    onLinkStarted,
-    onChanged,
-}: {
-    status: ChannelStatus;
-    workspaceId: string;
-    onLinkStarted: () => void;
-    onChanged: () => void;
-}) {
-    const [pending, startTransition] = useTransition();
-    const { telegram } = status;
+function ChannelCard({ meta, status, workspaceId }: { meta: ChannelMeta; status: ChannelState; workspaceId: string }) {
+    const Icon = meta.icon;
+    const [editing, setEditing] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const form = useForm({ webhookUrl: '', signingSecret: '', name: '' });
+    const pending = form.processing;
+    const [testing, setTesting] = useState(false);
+    const [unlinking, setUnlinking] = useState(false);
 
-    const connect = () =>
-        startTransition(async () => {
-            const res = await createTelegramLink(workspaceId);
-            if (!res.ok) return void toast.error('创建关联链接失败', { description: res.error });
-            window.open(res.url, '_blank', 'noopener');
-            onLinkStarted();
-            toast('请在 Telegram 中点击“开始”', { description: '关联成功后页面会自动更新，链接 15 分钟内有效。' });
+    const closeForm = () => {
+        setEditing(false);
+        setError(null);
+        form.reset();
+        form.clearErrors();
+    };
+
+    const submit = (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        setError(null);
+        form.transform((data) => ({
+            webhookUrl: data.webhookUrl.trim(),
+            signingSecret: data.signingSecret.trim(),
+            name: data.name.trim(),
+        }));
+        form.put(`/workspace/${workspaceId}/channels/${meta.id}`, {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(`${meta.name}已连接，测试消息已发送`);
+                closeForm();
+            },
+            onError: (errors) => {
+                const first = Object.values(errors)[0];
+                setError(first ? String(first) : `${meta.name}连接失败，请重试。`);
+            },
         });
-    const unlink = () =>
-        startTransition(async () => {
-            const res = await unlinkChannel(workspaceId, 'telegram');
-            if (!res.ok) return void toast.error('解除 Telegram 关联失败', { description: res.error });
-            toast.success('Telegram 已解除关联');
-            onChanged();
+    };
+
+    const test = () => {
+        setError(null);
+        setTesting(true);
+        router.post(
+            `/workspace/${workspaceId}/channels/${meta.id}/test`,
+            {},
+            {
+                preserveState: true,
+                preserveScroll: true,
+                onSuccess: () => toast.success(`${meta.name}测试消息已发送`),
+                onError: (errors) => {
+                    const first = Object.values(errors)[0];
+                    setError(first ? String(first) : `${meta.name}测试失败，请重试。`);
+                },
+                onFinish: () => setTesting(false),
+            },
+        );
+    };
+
+    const unlink = () => {
+        setError(null);
+        setUnlinking(true);
+        router.delete(`/workspace/${workspaceId}/channels/${meta.id}`, {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(`${meta.name}已断开`);
+                closeForm();
+            },
+            onError: (errors) => {
+                const first = Object.values(errors)[0];
+                setError(first ? String(first) : `${meta.name}断开失败，请重试。`);
+            },
+            onFinish: () => setUnlinking(false),
         });
+    };
 
-    return (
-        <ChannelCard
-            icon={<Send className="size-5" />}
-            name="Telegram"
-            linked={
-                telegram.linked
-                    ? `已关联${telegram.linked.username ? `：${telegram.linked.username}` : ''}${telegram.botUsername ? ` · @${telegram.botUsername}` : ''}`
-                    : null
-            }
-        >
-            {!telegram.configured ? (
-                <SetupNote>
-                    服务端尚未配置 Telegram。请将 <Code>TELEGRAM_BOT_TOKEN</Code>、<Code>TELEGRAM_BOT_USERNAME</Code> 和{' '}
-                    <Code>TELEGRAM_WEBHOOK_SECRET_TOKEN</Code> 添加到 <Code>.env</Code>，并把 webhook 指向{' '}
-                    <Code>/api/webhooks/telegram</Code>。
-                </SetupNote>
-            ) : telegram.linked ? (
-                <button type="button" disabled={pending} onClick={unlink} className="fn-pill text-[#b5473f]">
-                    <Unplug className="size-3.5" /> 解除关联
-                </button>
-            ) : (
-                <button
-                    type="button"
-                    disabled={pending}
-                    onClick={connect}
-                    className="fn-pill border-ink bg-ink text-panel hover:bg-ink/85"
-                >
-                    {pending ? <Loader2 className="size-3.5 animate-spin" /> : <ExternalLink className="size-3.5" />}{' '}
-                    连接 Telegram
-                </button>
-            )}
-        </ChannelCard>
-    );
-}
-
-function SlackCard({
-    status,
-    workspaceId,
-    onChanged,
-}: {
-    status: ChannelStatus;
-    workspaceId: string;
-    onChanged: () => void;
-}) {
-    const [pending, startTransition] = useTransition();
-    const { slack } = status;
-    const unlink = () =>
-        startTransition(async () => {
-            const res = await unlinkChannel(workspaceId, 'slack');
-            if (!res.ok) return void toast.error('解除 Slack 关联失败', { description: res.error });
-            toast.success('Slack 已解除关联', { description: '你也可以在 Slack 中移除 Dotty 应用。' });
-            onChanged();
-        });
-
-    return (
-        <ChannelCard
-            icon={<MessageCircle className="size-5" />}
-            name="Slack"
-            linked={slack.linked ? `已关联到 ${slack.linked.teamName ?? '你的 Slack 工作区'}` : null}
-        >
-            {!slack.configured ? (
-                <SetupNote>
-                    服务端尚未配置 Slack。请在 Slack 应用配置后将 <Code>SLACK_CLIENT_ID</Code>、{' '}
-                    <Code>SLACK_CLIENT_SECRET</Code>、<Code>SLACK_SIGNING_SECRET</Code> 和{' '}
-                    <Code>SLACK_ENCRYPTION_KEY</Code> 添加到 <Code>.env</Code>。
-                </SetupNote>
-            ) : !status.publicUrl ? (
-                <SetupNote>
-                    Slack 需要公开的 HTTPS 地址。请设置 <Code>CHAT_PUBLIC_URL</Code>（本地可使用 ngrok
-                    地址）并重启服务。
-                </SetupNote>
-            ) : slack.linked ? (
-                <button type="button" disabled={pending} onClick={unlink} className="fn-pill text-[#b5473f]">
-                    <Unplug className="size-3.5" /> 解除关联
-                </button>
-            ) : (
-                <a
-                    href={`/api/slack/install?workspace=${workspaceId}`}
-                    className="fn-pill border-ink bg-ink text-panel hover:bg-ink/85"
-                >
-                    <ExternalLink className="size-3.5" /> 添加到 Slack
-                </a>
-            )}
-        </ChannelCard>
-    );
-}
-
-function ChannelCard({
-    icon,
-    name,
-    linked,
-    children,
-}: {
-    icon: React.ReactNode;
-    name: string;
-    linked: string | null;
-    children: React.ReactNode;
-}) {
     return (
         <section
             className={cn(
-                'flex flex-col gap-3 rounded-[14px] border-2 bg-field p-4',
-                linked ? 'border-ink/70' : 'border-ink/20',
+                'flex flex-col gap-3 rounded-[14px] border-2 bg-field p-4 transition-colors',
+                status.connected ? 'border-ink/70' : 'border-ink/20',
             )}
         >
-            <div className="flex items-center gap-3">
-                <span className="grid size-10 place-items-center rounded-[10px] border border-hairline bg-white">
-                    {icon}
+            <div className="flex flex-wrap items-start gap-3">
+                <span className="grid size-10 shrink-0 place-items-center rounded-[10px] border border-hairline bg-white">
+                    <Icon className="size-5" style={{ color: meta.color }} strokeWidth={2.3} />
                 </span>
-                <div className="min-w-0">
-                    <p className="text-[15px] font-extrabold">{name}</p>
-                    <p className={cn('font-mono text-[12px]', linked ? 'text-status-working' : 'text-ink-muted')}>
-                        {linked ?? '未关联'}
-                    </p>
+                <div className="min-w-[180px] flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="text-[15px] font-extrabold text-ink">{meta.name}</h4>
+                        {status.connected ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-ok-bg px-2 py-0.5 font-mono text-[11px] text-status-working">
+                                <Check className="size-3" strokeWidth={3} /> 已连接
+                            </span>
+                        ) : (
+                            <span className="rounded-full bg-panel-sunken px-2 py-0.5 font-mono text-[11px] text-ink-muted">
+                                未连接
+                            </span>
+                        )}
+                        {status.connected && status.name && (
+                            <span className="max-w-full truncate font-mono text-[11.5px] text-ink-muted">
+                                · {status.name}
+                            </span>
+                        )}
+                    </div>
+                    <p className="mt-1.5 text-[12.5px] leading-snug text-ink/75">{meta.description}</p>
+                    <p className="mt-1 text-[12px] leading-snug text-ink-muted">{meta.setup}</p>
                 </div>
+                {!editing && (
+                    <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                        {status.connected ? (
+                            <>
+                                <button type="button" disabled={testing || pending} onClick={test} className="fn-pill">
+                                    {testing ? (
+                                        <Loader2 className="size-3.5 animate-spin" />
+                                    ) : (
+                                        <Send className="size-3.5" />
+                                    )}
+                                    发送测试
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={pending || unlinking}
+                                    onClick={() => {
+                                        setError(null);
+                                        setEditing(true);
+                                    }}
+                                    className="fn-pill"
+                                >
+                                    更换配置
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={pending}
+                                    onClick={unlink}
+                                    className="fn-pill text-[#b5473f]"
+                                >
+                                    {unlinking ? (
+                                        <Loader2 className="size-3.5 animate-spin" />
+                                    ) : (
+                                        <Unplug className="size-3.5" />
+                                    )}
+                                    断开
+                                </button>
+                            </>
+                        ) : (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setError(null);
+                                    setEditing(true);
+                                }}
+                                className="fn-pill border-ink bg-ink text-panel hover:bg-ink/85"
+                            >
+                                配置并连接
+                            </button>
+                        )}
+                    </div>
+                )}
             </div>
-            <div className="flex flex-wrap items-center gap-2">{children}</div>
+
+            {error && (
+                <p
+                    role="alert"
+                    className="rounded-[10px] border border-[#b5473f]/50 bg-danger-bg px-3 py-2 text-[12.5px] leading-snug text-ink"
+                >
+                    {error}
+                </p>
+            )}
+
+            {editing && (
+                <form onSubmit={submit} className="flex flex-col gap-3 border-t border-hairline pt-3">
+                    <label className="flex flex-col gap-1.5">
+                        <span className={labelClass}>Webhook 地址</span>
+                        <Input
+                            type="url"
+                            value={form.data.webhookUrl}
+                            onChange={(e) => form.setData('webhookUrl', e.target.value)}
+                            placeholder={meta.urlPlaceholder}
+                            autoComplete="off"
+                            spellCheck={false}
+                            required
+                            className={inputClass}
+                        />
+                    </label>
+                    {meta.secret && (
+                        <label className="flex flex-col gap-1.5">
+                            <span className={labelClass}>{meta.secret.label}</span>
+                            <Input
+                                type="text"
+                                value={form.data.signingSecret}
+                                onChange={(e) => form.setData('signingSecret', e.target.value)}
+                                placeholder={meta.secret.placeholder}
+                                autoComplete="off"
+                                className={cn(inputClass, 'secret-input')}
+                            />
+                        </label>
+                    )}
+                    <label className="flex flex-col gap-1.5">
+                        <span className={labelClass}>群名称（可选）</span>
+                        <Input
+                            value={form.data.name}
+                            onChange={(e) => form.setData('name', e.target.value)}
+                            maxLength={80}
+                            placeholder="例如：研发通知群"
+                            className={inputClass}
+                        />
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <button
+                            type="submit"
+                            disabled={pending}
+                            className="fn-pill border-ink bg-ink px-3 text-panel hover:bg-ink/85 disabled:opacity-50"
+                        >
+                            {pending ? <Loader2 className="size-3.5 animate-spin" /> : null} 保存并发送测试
+                        </button>
+                        <button type="button" disabled={pending} onClick={closeForm} className="fn-pill">
+                            取消
+                        </button>
+                    </div>
+                </form>
+            )}
         </section>
     );
-}
-
-function SetupNote({ children }: { children: React.ReactNode }) {
-    return (
-        <p className="rounded-[10px] bg-panel-sunken px-3 py-2 text-[12.5px] leading-snug text-ink/80">{children}</p>
-    );
-}
-
-function Code({ children }: { children: React.ReactNode }) {
-    return <code className="rounded bg-white px-1 font-mono text-[11.5px]">{children}</code>;
 }

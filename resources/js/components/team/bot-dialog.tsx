@@ -1,8 +1,8 @@
 'use client';
 
-import { useMemo, useState, useTransition } from 'react';
+import { useMemo, useState } from 'react';
+import { router, useForm, usePage } from '@inertiajs/react';
 import { Crown, Loader2, Plug, Trash2 } from 'lucide-react';
-import { deleteBot, saveBot } from '@/app/(routes)/workspace/team-actions';
 import { BotAvatar } from '@/components/office/bot-avatar';
 import { useOffice } from '@/components/office/office-provider';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -21,8 +21,10 @@ import { cn } from '@/lib/utils';
 import { AVATAR_SHAPES, BOT_MODELS, botSchema, fieldErrors, type BotInput } from '@/lib/office/schemas';
 import { defaultToolsFor, TOOL_CATALOG, TOOL_KEYS, toolsForRole } from '@/lib/office/tools';
 import { ALL_APPS, defaultAppKeys, hasAllApps } from '@/lib/integrations/app-access';
+import type { ConnectedApp } from '@/lib/integrations/composio';
 import type { BotRole } from '@/lib/office/types';
 import {
+    ConfirmDeleteBar,
     DialogBody,
     errorClass,
     FnSelect,
@@ -33,7 +35,6 @@ import {
     Swatches,
     TeamDialog,
 } from './form-bits';
-import { useConnectedApps } from './use-connected-apps';
 import { toast } from 'sonner';
 
 const BOT_COLORS = [
@@ -60,7 +61,6 @@ const SHAPE_LABEL: Record<(typeof AVATAR_SHAPES)[number], string> = {
 /** Create or edit a bot. The Head bot can be renamed/restyled but keeps its role and floor. */
 export function BotDialog({ botId, departmentId }: { botId?: string; departmentId?: string }) {
     const { snapshot, botById, departmentById, botsByFloor, floors, openEditor, selectBot, openSettings } = useOffice();
-    const { refreshOffice } = useOffice();
     const bot = botId ? botById.get(botId) : undefined;
     const isHead = bot?.role === 'head';
 
@@ -68,7 +68,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
     const firstWorkFloor = floors.find((f) => f.kind !== 'head') ?? floors[0];
     const startFloor = bot?.departmentId ?? departmentId ?? firstWorkFloor?.id ?? '';
 
-    const [values, setValues] = useState<BotInput>(() => {
+    const form = useForm<BotInput>(() => {
         const role: BotRole = bot?.role ?? 'worker';
         return {
             name: bot?.name ?? '',
@@ -84,11 +84,12 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
     });
     const [errors, setErrors] = useState<Record<string, string>>({});
     const [confirmDelete, setConfirmDelete] = useState(false);
-    const [pending, startTransition] = useTransition();
+    const [deleting, setDeleting] = useState(false);
+    const pending = form.processing || deleting;
 
     const close = () => openEditor(null);
     const set = <K extends keyof BotInput>(key: K, value: BotInput[K]) => {
-        setValues((v) => ({ ...v, [key]: value }));
+        form.setData({ ...form.data, [key]: value } as BotInput);
         setErrors((previous) => {
             const next = { ...previous };
             delete next[String(key)];
@@ -96,34 +97,37 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
         });
     };
 
-    const floor = departmentById.get(values.departmentId);
+    const floor = departmentById.get(form.data.departmentId);
     const onHeadFloor = floor?.kind === 'head';
-    const currentLead = (botsByFloor.get(values.departmentId) ?? []).find((b) => b.role === 'lead' && b.id !== botId);
-    const allowedTools = useMemo(() => new Set(toolsForRole(values.role).map((t) => t.key)), [values.role]);
+    const currentLead = (botsByFloor.get(form.data.departmentId) ?? []).find(
+        (b) => b.role === 'lead' && b.id !== botId,
+    );
+    const allowedTools = useMemo(() => new Set(toolsForRole(form.data.role).map((t) => t.key)), [form.data.role]);
 
     const setRole = (role: BotRole) => {
-        setValues((v) => ({ ...v, role, tools: v.tools.filter((t) => toolsForRole(role).some((x) => x.key === t)) }));
+        form.setData({
+            ...form.data,
+            role,
+            tools: form.data.tools.filter((t) => toolsForRole(role).some((x) => x.key === t)),
+        });
     };
     const setFloor = (id: string) => {
-        setValues((v) => ({
-            ...v,
+        form.setData({
+            ...form.data,
             departmentId: id,
             // The Head office has the Head instead of a Lead.
-            role: departmentById.get(id)?.kind === 'head' && v.role === 'lead' ? 'worker' : v.role,
-        }));
+            role: departmentById.get(id)?.kind === 'head' && form.data.role === 'lead' ? 'worker' : form.data.role,
+        });
     };
     const toggleTool = (key: string, on: boolean) =>
-        set('tools', on ? [...new Set([...values.tools, key])] : values.tools.filter((t) => t !== key));
+        set('tools', on ? [...new Set([...form.data.tools, key])] : form.data.tools.filter((t) => t !== key));
 
-    // Connected apps load in the background (cached), so the dialog opens at once and saving never waits.
-    const live = snapshot.workspace.id !== 'demo';
-    const connectedApps = useConnectedApps(snapshot.workspace.id, live);
-    const connected = connectedApps.data?.apps ?? [];
-    const allApps = hasAllApps(values.apps);
+    const connected = usePage<{ connectedApps?: ConnectedApp[] }>().props.connectedApps ?? [];
+    const allApps = hasAllApps(form.data.apps);
     // Apps this bot has that aren't connected any more stay listed, so they can be unticked.
     const appRows = [
         ...connected.map((a) => ({ ...a, connected: true })),
-        ...values.apps
+        ...form.data.apps
             .filter((slug) => slug !== ALL_APPS && !connected.some((a) => a.slug === slug))
             .map((slug) => ({ slug, name: slug, logo: null, connected: false })),
     ];
@@ -132,8 +136,8 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
         set(
             'apps',
             on
-                ? [...new Set([...values.apps.filter((k) => k !== ALL_APPS), slug])]
-                : values.apps.filter((k) => k !== slug && k !== ALL_APPS),
+                ? [...new Set([...form.data.apps.filter((k) => k !== ALL_APPS), slug])]
+                : form.data.apps.filter((k) => k !== slug && k !== ALL_APPS),
         );
     const goConnect = () => {
         close();
@@ -142,33 +146,50 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
 
     const submit = (e: React.FormEvent) => {
         e.preventDefault();
-        const parsed = botSchema.safeParse(values);
+        const parsed = botSchema.safeParse(form.data);
         if (!parsed.success) return setErrors(fieldErrors(parsed.error));
-        startTransition(async () => {
-            const res = await saveBot(snapshot.workspace.id, botId ?? null, parsed.data);
-            if (!res.ok) {
-                toast.error(bot ? '保存 Bot 失败' : '添加 Bot 失败', { description: res.error });
-                return setErrors({ ...res.fieldErrors, form: res.error });
-            }
-            toast.success(bot ? `${parsed.data.name} 已保存` : `${parsed.data.name} 已加入团队`);
-            close();
-            void refreshOffice();
-        });
+        setErrors({});
+        form.transform(() => parsed.data);
+        const options = {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(bot ? `${parsed.data.name} 已保存` : `${parsed.data.name} 已加入团队`);
+                close();
+            },
+            onError: (serverErrors: Record<string, string | string[] | undefined>) => {
+                const next = Object.fromEntries(
+                    Object.entries(serverErrors).map(([key, value]) => [key, String(value ?? '')]),
+                );
+                const first = Object.values(next).find(Boolean);
+                if (first) toast.error(bot ? '保存 Bot 失败' : '添加 Bot 失败', { description: first });
+                setErrors(next);
+            },
+        };
+        if (botId) form.patch(`/workspace/${snapshot.workspace.id}/bots/${botId}`, options);
+        else form.post(`/workspace/${snapshot.workspace.id}/bots`, options);
     };
 
-    const remove = () =>
-        startTransition(async () => {
-            if (!botId) return;
-            const res = await deleteBot(snapshot.workspace.id, botId);
-            if (!res.ok) {
-                toast.error('删除 Bot 失败', { description: res.error });
-                return setErrors({ form: res.error });
-            }
-            toast.success(`${bot?.name ?? 'Bot'} 已删除`);
-            selectBot(null);
-            close();
-            void refreshOffice();
+    const remove = () => {
+        if (!botId) return;
+        setDeleting(true);
+        router.delete(`/workspace/${snapshot.workspace.id}/bots/${botId}`, {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(`${bot?.name ?? 'Bot'} 已删除`);
+                selectBot(null);
+                close();
+            },
+            onError: (serverErrors) => {
+                const first = Object.values(serverErrors)[0];
+                const message = first ? String(first) : '删除 Bot 失败，请重试。';
+                toast.error('删除 Bot 失败', { description: message });
+                setErrors({ form: message });
+            },
+            onFinish: () => setDeleting(false),
         });
+    };
 
     const groups = [...new Set(TOOL_CATALOG.map((t) => t.group))];
 
@@ -195,7 +216,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                     id="bot-name"
                                     autoFocus
                                     maxLength={60}
-                                    value={values.name}
+                                    value={form.data.name}
                                     onChange={(e) => set('name', e.target.value)}
                                     aria-invalid={!!errors.name}
                                     placeholder="例如：发票跟进助手"
@@ -217,7 +238,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                         </FieldLabel>
                                         <FnSelect
                                             id="bot-floor"
-                                            value={values.departmentId}
+                                            value={form.data.departmentId}
                                             onChange={setFloor}
                                             items={floors.map((f) => ({
                                                 value: f.id,
@@ -238,12 +259,12 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                                         key={r}
                                                         type="button"
                                                         role="radio"
-                                                        aria-checked={values.role === r}
+                                                        aria-checked={form.data.role === r}
                                                         disabled={disabled}
                                                         onClick={() => setRole(r)}
                                                         className={cn(
                                                             'h-10 rounded-[10px] border-2 text-[14px] font-bold capitalize transition-colors disabled:opacity-40',
-                                                            values.role === r
+                                                            form.data.role === r
                                                                 ? 'border-ink bg-honey shadow-[0_2px_0_0_var(--lip)]'
                                                                 : 'border-ink/30 bg-field',
                                                         )}
@@ -257,7 +278,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                     <FieldDescription className="text-[12.5px] text-ink-muted sm:col-span-2">
                                         {onHeadFloor
                                             ? '总控办公室由总控 Bot 负责，这里的其他 Bot 都是执行角色。'
-                                            : values.role === 'lead' && currentLead
+                                            : form.data.role === 'lead' && currentLead
                                               ? `将替换 ${currentLead.name} 成为本层主管，原主管会转为执行角色。`
                                               : '每个楼层有一个主管，可以向办公室里的任意 Bot 分派任务。'}
                                     </FieldDescription>
@@ -272,13 +293,13 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                             key={shape}
                                             type="button"
                                             role="radio"
-                                            aria-checked={values.shape === shape}
+                                            aria-checked={form.data.shape === shape}
                                             aria-label={SHAPE_LABEL[shape]}
                                             title={SHAPE_LABEL[shape]}
                                             onClick={() => set('shape', shape)}
                                             className={cn(
                                                 'grid aspect-square place-items-center rounded-[10px] border-2 transition-transform hover:-translate-y-0.5',
-                                                values.shape === shape
+                                                form.data.shape === shape
                                                     ? 'border-ink bg-honey shadow-[0_2px_0_0_var(--lip)]'
                                                     : 'border-ink/25 bg-field',
                                             )}
@@ -287,7 +308,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                                 bot={{
                                                     name: shape,
                                                     status: 'resting',
-                                                    avatar: { shape, color: values.color },
+                                                    avatar: { shape, color: form.data.color },
                                                 }}
                                                 size={34}
                                             />
@@ -297,7 +318,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                 <Swatches
                                     label="颜色"
                                     colors={BOT_COLORS}
-                                    value={values.color}
+                                    value={form.data.color}
                                     onChange={(c) => set('color', c)}
                                 />
                             </FieldSet>
@@ -306,18 +327,18 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                         <div className="flex flex-col items-center gap-2 rounded-[14px] border-2 border-ink/20 bg-field p-3 sm:self-start">
                             <BotAvatar
                                 bot={{
-                                    name: values.name || '新 Bot',
+                                    name: form.data.name || '新 Bot',
                                     status: 'working',
-                                    avatar: { shape: values.shape, color: values.color },
+                                    avatar: { shape: form.data.shape, color: form.data.color },
                                 }}
                                 size={110}
                                 animated
                             />
                             <p className="max-w-full truncate text-center text-[14px] font-extrabold">
-                                {values.name.trim() || '新 Bot'}
+                                {form.data.name.trim() || '新 Bot'}
                             </p>
                             <p className="font-mono text-[11px] text-ink-muted">
-                                {isHead ? '总控' : values.role === 'lead' ? '主管' : '执行'}
+                                {isHead ? '总控' : form.data.role === 'lead' ? '主管' : '执行'}
                             </p>
                         </div>
                     </div>
@@ -331,7 +352,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                 id="bot-instructions"
                                 rows={4}
                                 maxLength={4000}
-                                value={values.instructions}
+                                value={form.data.instructions}
                                 onChange={(e) => set('instructions', e.target.value)}
                                 aria-invalid={!!errors.instructions}
                                 placeholder="例如：每周一跟进未付款发票，起草礼貌提醒，并在发送前征求我的同意。"
@@ -346,7 +367,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                             </FieldLabel>
                             <FnSelect
                                 id="bot-model"
-                                value={values.model}
+                                value={form.data.model}
                                 onChange={(m) => set('model', m)}
                                 items={BOT_MODELS}
                             />
@@ -373,7 +394,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                                 >
                                                     <Checkbox
                                                         id={`tool-${t.key}`}
-                                                        checked={values.tools.includes(t.key)}
+                                                        checked={form.data.tools.includes(t.key)}
                                                         onCheckedChange={(c) => toggleTool(t.key, c === true)}
                                                         className="border-ink/60 data-checked:border-ink data-checked:bg-ink"
                                                     />
@@ -419,19 +440,12 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                 </FieldLabel>
                             </Field>
 
-                            {live && connectedApps.isPending ? (
-                                <p className="flex items-center gap-2 text-[13px] text-ink-muted">
-                                    <Loader2 className="size-3.5 animate-spin" /> 正在加载已连接应用…
-                                </p>
-                            ) : appRows.length === 0 ? (
+                            {appRows.length === 0 ? (
                                 <div className="flex flex-wrap items-center gap-2 rounded-[10px] bg-panel-sunken px-3 py-2 text-[13px]">
                                     <span className="min-w-0 flex-1">
-                                        {connectedApps.data?.error && !connectedApps.data.setup
-                                            ? connectedApps.data.error
-                                            : '还没有连接应用。'}{' '}
-                                        你仍然可以添加这个 Bot，连接应用后它会自动获得访问权限。
+                                        还没有连接应用。你仍然可以添加这个 Bot，连接应用后它会自动获得访问权限。
                                     </span>
-                                    {live && (
+                                    {snapshot.workspace.id !== 'demo' && (
                                         <button type="button" className="fn-pill" onClick={goConnect}>
                                             <Plug className="size-3.5" /> 连接应用
                                         </button>
@@ -443,7 +457,7 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                                         <Field key={app.slug} orientation="horizontal" className="items-center gap-2">
                                             <Checkbox
                                                 id={`app-${app.slug}`}
-                                                checked={allApps ? app.connected : values.apps.includes(app.slug)}
+                                                checked={allApps ? app.connected : form.data.apps.includes(app.slug)}
                                                 disabled={allApps}
                                                 onCheckedChange={(c) => toggleApp(app.slug, c === true)}
                                                 className="border-ink/60 data-checked:border-ink data-checked:bg-ink"
@@ -492,20 +506,25 @@ export function BotDialog({ botId, departmentId }: { botId?: string; departmentI
                         </button>
                     )}
                     {confirmDelete && (
-                        <span className="flex items-center gap-2 text-[13px]">
-                            确定删除 {bot?.name}？它的笔记和聊天记录也会一起删除。
-                            <button
-                                type="button"
-                                disabled={pending}
-                                className="fn-pill border-[#b5473f] bg-[#dd6d62] text-white"
-                                onClick={remove}
-                            >
-                                确认删除
-                            </button>
-                            <button type="button" className="fn-pill" onClick={() => setConfirmDelete(false)}>
-                                保留
-                            </button>
-                        </span>
+                        <ConfirmDeleteBar
+                            actions={
+                                <>
+                                    <button
+                                        type="button"
+                                        disabled={pending}
+                                        className="fn-pill border-[#b5473f] bg-[#dd6d62] text-white"
+                                        onClick={remove}
+                                    >
+                                        确认删除
+                                    </button>
+                                    <button type="button" className="fn-pill" onClick={() => setConfirmDelete(false)}>
+                                        保留
+                                    </button>
+                                </>
+                            }
+                        >
+                            确定删除 <strong>{bot?.name}</strong>？它的笔记和聊天记录也会一起删除。
+                        </ConfirmDeleteBar>
                     )}
                     <div className="ml-auto flex gap-2">
                         <button type="button" className="fn-sticker h-10" onClick={close}>

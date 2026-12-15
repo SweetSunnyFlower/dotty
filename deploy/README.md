@@ -1,7 +1,7 @@
 # Dotty 自托管部署
 
-Dotty 的生产进程只有一个 Go 二进制 `app`。Web 和 worker 启动同一个二进制，分别执行默认服务命令和
-`worker` 命令；浏览器界面由 Vite 预先构建到 `public/build`，生产环境不需要 Node.js 服务。
+Dotty 使用同一个 Go 二进制 `app` 运行 Web、Laravel Queue worker、Laravel Scheduler 和
+Laravel Reverb。浏览器界面由 Vite 预先构建到 `public/build`，生产环境不需要 Node.js 服务。
 
 ## 1. 系统要求
 
@@ -20,13 +20,18 @@ usermod -aG docker dotty
 
 ## 2. 构建
 
-推荐用 Docker 多阶段构建：
+浏览器需要知道 Reverb 的公开连接信息。这些值会由 Vite 写入静态资源，因此镜像构建时要传入：
 
 ```bash
-docker build -t dotty-app:latest .
+docker build \
+  --build-arg VITE_REVERB_APP_KEY=your-public-reverb-key \
+  --build-arg VITE_REVERB_HOST=dotty.example.com \
+  --build-arg VITE_REVERB_PORT=443 \
+  --build-arg VITE_REVERB_SCHEME=https \
+  -t dotty-app:latest .
 ```
 
-也可以在没有 Docker 的机器上构建：
+也可以在没有 Docker 的机器上构建；此时 Vite 从项目 `.env` 读取 `VITE_REVERB_*`：
 
 ```bash
 npm ci
@@ -34,11 +39,13 @@ npm run build
 go build -trimpath -ldflags="-s -w" -o app .
 ```
 
-代码沙箱镜像使用 Docker 构建：
+代码沙箱使用单个多语言 Docker 镜像（默认 `localhost/dotty-sandbox:latest`，包含 Node.js、Python、Go、Rust、Ruby）：
 
 ```bash
 CONTAINER_BIN=docker deploy/sandbox/build.sh
 ```
+
+设置 `SANDBOX_ENABLED=true` 后，Bot 可以在该沙箱中读写文件、运行命令和生成可下载产物，不需要连接 GitHub；GitHub 代码任务也复用同一镜像。容器无网络且根文件系统只读，运行依赖应使用镜像预装工具。生产机可设置 `DOTTY_SANDBOX_ROOT=/var/lib/dotty/sandboxes`，并确保 worker 与 Docker daemon 看到同一路径。
 
 ## 3. 配置与数据库
 
@@ -49,27 +56,44 @@ APP_ENV=production
 APP_DEBUG=false
 APP_KEY=base64:...
 APP_URL=https://dotty.example.com
-CHAT_PUBLIC_URL=https://dotty.example.com
 DATABASE_URL=postgresql://dotty:password@127.0.0.1:5432/dotty
 DEEPSEEK_API_KEY=...
 SEARXNG_URL=http://127.0.0.1:8080
+CACHE_STORE=database
+QUEUE_CONNECTION=database
+
+BROADCAST_CONNECTION=reverb
+REVERB_APP_ID=flower-bot
+REVERB_APP_KEY=your-public-reverb-key
+REVERB_APP_SECRET=openssl-rand-hex-32
+REVERB_HOST=dotty.example.com
+REVERB_PORT=443
+REVERB_SCHEME=https
+REVERB_SERVER_HOST=127.0.0.1
+REVERB_SERVER_PORT=8081
 ```
 
-已有 Dotty PostgreSQL 数据库可以直接继续使用，不需要重复执行迁移。只有新建空数据库时才运行：
+`REVERB_APP_SECRET` 只保存在服务器。`VITE_REVERB_*` 是构建时变量，值应与上面的公开连接信息一致。
+
+每次首次安装或升级都先备份数据库，然后运行前向迁移（保留现有数据）：
 
 ```bash
 ./app migrate --force
 ```
 
+不要对包含现有数据的数据库执行 `migrate:fresh`。
+
 ## 4. SearXNG、Caddy 和 systemd
 
-安装 `deploy/Caddyfile` 到 `/etc/caddy/Caddyfile`，设置 `DOMAIN` 与 `ACME_EMAIL`。安装三个
-systemd unit：
+安装 `deploy/Caddyfile` 到 `/etc/caddy/Caddyfile`，设置 `DOMAIN` 与 `ACME_EMAIL`。Caddy 会把
+`/app/*` 和 `/apps/*` 转给本机 Reverb，其余请求转给 Go Web。
+
+安装所有 systemd unit：
 
 ```bash
 cp deploy/systemd/dotty*.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now dotty dotty-worker dotty-searxng caddy
+systemctl enable --now dotty dotty-worker dotty-scheduler dotty-reverb dotty-searxng caddy
 ```
 
 健康检查：
@@ -77,6 +101,10 @@ systemctl enable --now dotty dotty-worker dotty-searxng caddy
 ```bash
 curl -fsS https://$DOMAIN/up
 curl -fsS https://$DOMAIN/api/metrics | head
-systemctl status dotty dotty-worker dotty-searxng caddy
+systemctl status dotty dotty-worker dotty-scheduler dotty-reverb dotty-searxng caddy
 journalctl -u dotty-worker -f
+journalctl -u dotty-reverb -f
 ```
+
+`reverb:start` 是单进程 Reverb，适合单机或开发环境。需要多节点水平扩展时，将 `.env` 中的
+`REVERB_*` 指向托管的 Reverb 服务，并停止本地 `dotty-reverb` 进程。

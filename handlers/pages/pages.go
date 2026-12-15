@@ -1,14 +1,23 @@
 package pages
 
 import (
-	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 
+	"go.laravel.com/auth"
+	"go.laravel.com/db"
 	"go.laravel.com/inertia"
+	"go.laravel.com/model"
 	"go.laravel.com/web"
 
+	"app/handlers/apps"
+	"app/handlers/channels"
+	"app/handlers/chat"
+	"app/handlers/github"
 	"app/handlers/office"
+	"app/handlers/settings"
+	"app/handlers/tasks"
 	"app/models"
 )
 
@@ -19,12 +28,12 @@ func Landing(r *web.Request) *web.Response {
 }
 
 func WorkspaceIndex(r *web.Request) *web.Response {
-	response := office.Index(r)
-	if response.Status >= 400 {
-		return response
+	user := models.CurrentUser(r)
+	if user == nil {
+		return web.Redirect("/login")
 	}
-	var workspaces []office.Workspace
-	if err := json.Unmarshal(response.Body, &workspaces); err != nil {
+	workspaces, err := office.ListWorkspaces(r, user.ID)
+	if err != nil {
 		return web.Fail(err)
 	}
 	if len(workspaces) == 0 {
@@ -43,12 +52,12 @@ func WorkspaceIndex(r *web.Request) *web.Response {
 }
 
 func NewWorkspace(r *web.Request) *web.Response {
-	response := office.Index(r)
-	if response.Status >= 400 {
-		return response
+	user := models.CurrentUser(r)
+	if user == nil {
+		return web.Redirect("/login")
 	}
-	var workspaces []office.Workspace
-	if err := json.Unmarshal(response.Body, &workspaces); err != nil {
+	workspaces, err := office.ListWorkspaces(r, user.ID)
+	if err != nil {
 		return web.Fail(err)
 	}
 	props := inertia.Props{"firstTime": len(workspaces) == 0}
@@ -58,30 +67,87 @@ func NewWorkspace(r *web.Request) *web.Response {
 	return inertia.Render("Workspace/New", props)
 }
 
+type officeQuery struct {
+	Task     string `json:"task"`
+	Bot      string `json:"bot"`
+	Settings string `json:"settings"`
+}
+
 func Office(r *web.Request) *web.Response {
-	response := office.Show(r)
-	if response.Status == http.StatusNotFound {
-		return web.Abort(http.StatusNotFound)
+	user := models.CurrentUser(r)
+	if user == nil {
+		return web.Redirect("/login")
 	}
-	if response.Status >= 400 {
-		return web.Abort(response.Status)
-	}
-	var snapshot office.Snapshot
-	if err := json.Unmarshal(response.Body, &snapshot); err != nil {
+	workspaceID := r.PathValue("workspace")
+	snapshot, found, err := office.SnapshotFor(r, user.ID, workspaceID)
+	if err != nil {
 		return web.Fail(err)
 	}
-	user := models.CurrentUser(r)
-	props := inertia.Props{"snapshot": snapshot}
-	if user != nil {
-		props["user"] = map[string]any{"id": user.ID, "name": user.Name, "email": user.Email}
+	if !found {
+		return web.Abort(http.StatusNotFound)
+	}
+	query, err := r.Query[officeQuery]()
+	if err != nil {
+		return web.Fail(err)
+	}
+	props := inertia.Props{
+		"snapshot": snapshot,
+	}
+	connectedApps, err := apps.List(r, workspaceID)
+	if err != nil {
+		return web.Fail(err)
+	}
+	props["connectedApps"] = connectedApps
+
+	if query.Task != "" {
+		detail, err := tasks.LoadDetail(r, query.Task)
+		if err == nil {
+			props["taskDetail"] = detail
+		} else if db.IsNotFound(err) || isDenied(err) {
+			props["taskDetail"] = map[string]any{"ok": false, "error": "任务不存在，或者你没有访问权限。"}
+		} else {
+			return web.Fail(err)
+		}
+	}
+	if query.Bot != "" {
+		bot, err := model.Find[models.Bot](r, query.Bot)
+		if err != nil {
+			if !db.IsNotFound(err) {
+				return web.Fail(err)
+			}
+		} else if bot.WorkspaceID == workspaceID {
+			messages, err := chat.LoadThread(r, query.Bot)
+			if err != nil {
+				return web.Fail(err)
+			}
+			props["thread"] = map[string]any{"botId": query.Bot, "messages": messages}
+		}
+	}
+	if query.Settings != "" {
+		workspaceSettings, err := settings.Read(r, workspaceID)
+		if err != nil {
+			return web.Fail(err)
+		}
+		channelStatus, err := channels.ReadStatus(r, workspaceID, user.ID)
+		if err != nil {
+			return web.Fail(err)
+		}
+		githubStatus, err := github.ReadStatus(r, workspaceID, user.ID)
+		if err != nil {
+			return web.Fail(err)
+		}
+		props["workspaceSettings"] = workspaceSettings
+		props["channels"] = channelStatus
+		props["github"] = githubStatus
 	}
 	return inertia.Render("Office", props)
 }
 
-func Boards(r *web.Request) *web.Response {
-	return web.Redirect("/workspace/" + url.PathEscape(r.PathValue("workspace")) + "?board=1")
+func isDenied(err error) bool {
+	_, denied := errors.AsType[*auth.Denial](err)
+	return denied
 }
 
-func Verified(r *web.Request) *web.Response {
-	return inertia.Render("Auth/Verified", inertia.Props{})
+func Boards(r *web.Request) *web.Response {
+	return web.Redirect("/workspace/" + url.PathEscape(r.PathValue("workspace")) + "?board=1")
 }

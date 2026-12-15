@@ -12,11 +12,14 @@ import (
 	"github.com/robfig/cron/v3"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+	"go.laravel.com/validation"
+	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
 	"app/actions"
+	"app/models"
 	"app/support/api"
-	"app/support/backendauth"
 )
 
 const maxRoutines = 50
@@ -30,199 +33,202 @@ type Input struct {
 	Enabled  bool   `json:"enabled"`
 }
 
+func (f *Input) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Name, rule.Required, rule.Max(80)).Label("例行任务名称"),
+		rule.Field(&f.BotID, rule.Required, rule.UUID).Label("Bot"),
+		rule.Field(&f.Cron, rule.Required, rule.Max(100), rule.Regex(`^\s*\S+(\s+\S+){4}\s*$`)).Label("计划"),
+		rule.Field(&f.TimeZone, rule.Required, rule.Max(64)).Label("时区"),
+		rule.Field(&f.Prompt, rule.Required, rule.Min(3), rule.Max(4000)).Label("任务说明"),
+	)
+}
+
 type enabledInput struct {
 	Enabled *bool `json:"enabled"`
 }
 
-type routineRow struct {
-	ID          string `db:"id"`
-	WorkspaceID string `db:"workspace_id"`
-	Cron        string `db:"cron"`
-	TimeZone    string `db:"timezone"`
+func (f *enabledInput) Rules() validation.Rules {
+	return validation.For(f, rule.Field(&f.Enabled, rule.Required).Label("启用状态"))
 }
 
 func Store(r *web.Request) *web.Response {
-	var input Input
-	if err := r.BindInto(&input); err != nil {
+	input, err := r.Validate[Input]()
+	if err != nil {
 		return web.Fail(err)
 	}
 	if message := validate(&input); message != "" {
-		return api.Error(http.StatusUnprocessableEntity, message)
+		return api.RequestError(r, http.StatusUnprocessableEntity, message, "name")
 	}
 	workspaceID := r.PathValue("workspace")
-	if !validUUID(workspaceID) || !ownsWorkspace(r, workspaceID) {
-		return api.Error(http.StatusNotFound, "工作空间不存在。")
+	if _, err := actions.AuthorizeWorkspace(r, workspaceID); err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "工作空间不存在。", "")
+		}
+		return web.Fail(err)
 	}
 	if !botBelongsToWorkspace(r, input.BotID, workspaceID) {
-		return api.Error(http.StatusUnprocessableEntity, "这个 Bot 不属于当前工作空间。")
+		return api.RequestError(r, http.StatusUnprocessableEntity, "这个 Bot 不属于当前工作空间。", "")
 	}
-	count, err := db.SelectOne[int](r,
-		`select count(*)::int from routines where workspace_id = cast(? as uuid)`,
-		workspaceID,
-	)
+	count, err := model.Query[models.Routine]().WhereEq("workspace_id", workspaceID).Count(r)
 	if err != nil {
 		return web.Fail(err)
 	}
 	if count >= maxRoutines {
-		return api.Error(http.StatusUnprocessableEntity, "一个工作空间最多可以有 50 个例行任务。")
+		return api.RequestError(r, http.StatusUnprocessableEntity, "一个工作空间最多可以有 50 个例行任务。", "")
 	}
 	next, err := nextRun(r, input.Enabled, input.Cron, input.TimeZone)
 	if err != nil {
-		return api.Error(http.StatusUnprocessableEntity, "这不是有效的计划时间。")
+		return api.RequestError(r, http.StatusUnprocessableEntity, "这不是有效的计划时间。", "")
 	}
-	id, err := db.SelectOne[string](r,
-		`insert into routines (workspace_id, bot_id, name, cron, timezone, prompt, enabled, next_run_at)
-		 values (cast(? as uuid), cast(? as uuid), ?, ?, ?, ?, ?, ?)
-		 returning id::text`,
-		workspaceID, input.BotID, input.Name, input.Cron, input.TimeZone, input.Prompt, input.Enabled, next,
-	)
-	if err != nil {
+	routine := models.Routine{
+		WorkspaceID: workspaceID, BotID: input.BotID, Name: input.Name,
+		Cron: input.Cron, Timezone: input.TimeZone, Prompt: input.Prompt,
+		Enabled: input.Enabled, NextRunAt: next,
+	}
+	if err := model.Create(r, &routine); err != nil {
 		return web.Fail(err)
 	}
-	return web.JSON(map[string]any{"ok": true, "id": id})
+	actions.BroadcastWorkspaceChange(r, workspaceID, "routines", "created", &routine.BotID, nil)
+	return api.RequestSuccess(r, map[string]any{"ok": true, "id": routine.ID}, "", "")
 }
 
 func Update(r *web.Request) *web.Response {
-	var input Input
-	if err := r.BindInto(&input); err != nil {
+	input, err := r.Validate[Input]()
+	if err != nil {
 		return web.Fail(err)
 	}
 	if message := validate(&input); message != "" {
-		return api.Error(http.StatusUnprocessableEntity, message)
+		return api.RequestError(r, http.StatusUnprocessableEntity, message, "name")
 	}
 	workspaceID := r.PathValue("workspace")
 	routineID := r.PathValue("routine")
 	if !validUUID(workspaceID) || !validUUID(routineID) {
-		return api.Error(http.StatusNotFound, "这个例行任务已不存在。")
+		return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
 	}
-	if !ownsWorkspace(r, workspaceID) || !botBelongsToWorkspace(r, input.BotID, workspaceID) {
-		return api.Error(http.StatusUnprocessableEntity, "这个 Bot 不属于当前工作空间。")
+	if _, err := actions.AuthorizeWorkspace(r, workspaceID); err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+		}
+		return web.Fail(err)
+	}
+	if !botBelongsToWorkspace(r, input.BotID, workspaceID) {
+		return api.RequestError(r, http.StatusUnprocessableEntity, "这个 Bot 不属于当前工作空间。", "")
 	}
 	next, err := nextRun(r, input.Enabled, input.Cron, input.TimeZone)
 	if err != nil {
-		return api.Error(http.StatusUnprocessableEntity, "这不是有效的计划时间。")
+		return api.RequestError(r, http.StatusUnprocessableEntity, "这不是有效的计划时间。", "")
 	}
-	rows, err := db.Select[string](r,
-		`update routines r
-		 set bot_id = cast(? as uuid), name = ?, cron = ?, timezone = ?,
-		     prompt = ?, enabled = ?, next_run_at = ?
-		 where r.id = cast(? as uuid)
-		   and r.workspace_id = cast(? as uuid)
-		   and exists (
-		     select 1 from workspaces w
-		     where w.id = r.workspace_id and w.owner_id = cast(? as uuid)
-		   )
-		 returning r.id::text`,
-		input.BotID, input.Name, input.Cron, input.TimeZone, input.Prompt,
-		input.Enabled, next, routineID, workspaceID, backendauth.UserID(r),
-	)
-	if err != nil {
+	routine, err := model.Find[models.Routine](r, routineID)
+	if err != nil || routine.WorkspaceID != workspaceID {
+		if err != nil && !db.IsNotFound(err) {
+			return web.Fail(err)
+		}
+		return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+	}
+	if err := model.Update(r, &routine, db.Values{
+		"bot_id": input.BotID, "name": input.Name, "cron": input.Cron, "timezone": input.TimeZone,
+		"prompt": input.Prompt, "enabled": input.Enabled, "next_run_at": next,
+	}); err != nil {
 		return web.Fail(err)
 	}
-	if len(rows) == 0 {
-		return api.Error(http.StatusNotFound, "这个例行任务已不存在。")
-	}
-	return web.JSON(map[string]any{"ok": true, "id": routineID})
+	actions.BroadcastWorkspaceChange(r, routine.WorkspaceID, "routines", "updated", &routine.BotID, nil)
+	return api.RequestSuccess(r, map[string]any{"ok": true, "id": routineID}, "", "")
 }
 
 func UpdateEnabled(r *web.Request) *web.Response {
-	var input enabledInput
-	if err := r.BindInto(&input); err != nil {
+	input, err := r.Validate[enabledInput]()
+	if err != nil {
 		return web.Fail(err)
 	}
 	if input.Enabled == nil {
-		return api.Error(http.StatusUnprocessableEntity, "请选择是否启用。")
+		return api.RequestError(r, http.StatusUnprocessableEntity, "请选择是否启用。", "")
 	}
 	routineID := r.PathValue("routine")
-	rows, err := db.Select[routineRow](r,
-		`select r.id::text, r.workspace_id::text, r.cron, r.timezone
-		 from routines r
-		 join workspaces w on w.id = r.workspace_id
-		 where r.id = cast(? as uuid) and w.owner_id = cast(? as uuid)`,
-		routineID, backendauth.UserID(r),
-	)
+	if !validUUID(routineID) {
+		return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+	}
+	routine, err := model.Find[models.Routine](r, routineID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+		}
 		return web.Fail(err)
 	}
-	if len(rows) == 0 {
-		return api.Error(http.StatusNotFound, "这个例行任务已不存在。")
+	if _, err := actions.AuthorizeWorkspace(r, routine.WorkspaceID); err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+		}
+		return web.Fail(err)
 	}
-	next, err := nextRun(r, *input.Enabled, rows[0].Cron, rows[0].TimeZone)
+	next, err := nextRun(r, *input.Enabled, routine.Cron, routine.Timezone)
 	if err != nil {
-		return api.Error(http.StatusUnprocessableEntity, "这个计划之后不会再运行，请先修改时间。")
+		return api.RequestError(r, http.StatusUnprocessableEntity, "这个计划之后不会再运行，请先修改时间。", "")
 	}
 	if *input.Enabled && next == nil {
-		return api.Error(http.StatusUnprocessableEntity, "这个计划之后不会再运行，请先修改时间。")
+		return api.RequestError(r, http.StatusUnprocessableEntity, "这个计划之后不会再运行，请先修改时间。", "")
 	}
-	_, err = db.Exec(r,
-		`update routines set enabled = ?, next_run_at = ? where id = cast(? as uuid)`,
-		*input.Enabled, next, routineID,
-	)
-	if err != nil {
+	if err := model.Update(r, &routine, db.Values{"enabled": *input.Enabled, "next_run_at": next}); err != nil {
 		return web.Fail(err)
 	}
-	return api.OK()
+	actions.BroadcastWorkspaceChange(r, routine.WorkspaceID, "routines", "updated", &routine.BotID, nil)
+	return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
 }
 
 func Destroy(r *web.Request) *web.Response {
-	result, err := db.Exec(r,
-		`delete from routines r
-		 where r.id = cast(? as uuid)
-		   and exists (
-		     select 1 from workspaces w
-		     where w.id = r.workspace_id and w.owner_id = cast(? as uuid)
-		   )`,
-		r.PathValue("routine"), backendauth.UserID(r),
-	)
+	routineID := r.PathValue("routine")
+	if !validUUID(routineID) {
+		return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+	}
+	routine, err := model.Find[models.Routine](r, routineID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+		}
 		return web.Fail(err)
 	}
-	deleted, err := result.RowsAffected()
-	if err != nil {
+	if _, err := actions.AuthorizeWorkspace(r, routine.WorkspaceID); err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+		}
 		return web.Fail(err)
 	}
-	if deleted == 0 {
-		return api.Error(http.StatusNotFound, "这个例行任务已不存在。")
+	if err := model.Delete(r, &routine); err != nil {
+		return web.Fail(err)
 	}
-	return api.OK()
+	actions.BroadcastWorkspaceChange(r, routine.WorkspaceID, "routines", "deleted", &routine.BotID, nil)
+	return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
 }
 
 func RunNow(r *web.Request) *web.Response {
 	routineID := r.PathValue("routine")
-	rows, err := db.Select[struct {
-		ID          string `db:"id"`
-		WorkspaceID string `db:"workspace_id"`
-		BotID       string `db:"bot_id"`
-		Name        string `db:"name"`
-		Prompt      string `db:"prompt"`
-		Cron        string `db:"cron"`
-		TimeZone    string `db:"timezone"`
-	}](r,
-		`select r.id::text, r.workspace_id::text, r.bot_id::text, r.name, r.prompt, r.cron, r.timezone
-		 from routines r
-		 join workspaces w on w.id = r.workspace_id
-		 where r.id = cast(? as uuid) and w.owner_id = cast(? as uuid)`,
-		routineID, backendauth.UserID(r),
-	)
+	if !validUUID(routineID) {
+		return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+	}
+	routine, err := model.Find[models.Routine](r, routineID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+		}
 		return web.Fail(err)
 	}
-	if len(rows) == 0 {
-		return api.Error(http.StatusNotFound, "这个例行任务已不存在。")
+	if _, err := actions.AuthorizeWorkspace(r, routine.WorkspaceID); err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "这个例行任务已不存在。", "")
+		}
+		return web.Fail(err)
 	}
-	row := rows[0]
 	now := date.Now(r)
 	result, err := actions.StartRoutineRun(r, actions.RoutineRef{
-		ID: row.ID, WorkspaceID: row.WorkspaceID, BotID: row.BotID,
-		Name: row.Name, Prompt: row.Prompt, Cron: row.Cron, TimeZone: row.TimeZone,
-	}, now, fmt.Sprintf("now-%d", now.UnixNano()))
+		ID: routine.ID, WorkspaceID: routine.WorkspaceID, BotID: routine.BotID,
+		Name: routine.Name, Prompt: routine.Prompt, Cron: routine.Cron, TimeZone: routine.Timezone,
+	}, now)
 	if err != nil {
 		return web.Fail(err)
 	}
 	if !result.OK {
-		return api.Error(http.StatusUnprocessableEntity, fmt.Sprintf("运行失败：%s。", result.Reason))
+		return api.RequestError(r, http.StatusUnprocessableEntity, fmt.Sprintf("运行失败：%s。", result.Reason), "")
 	}
-	return web.JSON(map[string]any{"ok": true, "id": result.TaskID})
+	return api.RequestSuccess(r, map[string]any{"ok": true, "id": result.TaskID}, "", "")
 }
 
 func validate(input *Input) string {
@@ -268,20 +274,9 @@ func nextRun(ctx context.Context, enabled bool, expression, timeZone string) (*t
 	return &next, nil
 }
 
-func ownsWorkspace(r *web.Request, workspaceID string) bool {
-	rows, err := db.Select[int](r,
-		`select 1 from workspaces where id = cast(? as uuid) and owner_id = cast(? as uuid)`,
-		workspaceID, backendauth.UserID(r),
-	)
-	return err == nil && len(rows) > 0
-}
-
 func botBelongsToWorkspace(r *web.Request, botID, workspaceID string) bool {
-	rows, err := db.Select[int](r,
-		`select 1 from bots where id = cast(? as uuid) and workspace_id = cast(? as uuid)`,
-		botID, workspaceID,
-	)
-	return err == nil && len(rows) > 0
+	bot, err := model.Find[models.Bot](r, botID)
+	return err == nil && bot.WorkspaceID == workspaceID
 }
 
 func validUUID(value string) bool {

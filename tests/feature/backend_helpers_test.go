@@ -177,12 +177,12 @@ func newFakeDeepSeek(t testing.TB, reply fakeCompletion) *fakeDeepSeekServer {
 
 func sseText(text, finishReason string, promptTokens, completionTokens int) []string {
 	return []string{
-		fmt.Sprintf(`data: {"choices":[{"delta":{"content":%q},"finish_reason":null}]}`, text),
+		fmt.Sprintf(`data: {"choices":[{"delta":{"content":%q},"finish_reason":null}]}`, text), "",
 		fmt.Sprintf(
 			`data: {"choices":[{"delta":{"content":""},"finish_reason":%q}],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}}`,
 			finishReason, promptTokens, completionTokens, promptTokens+completionTokens,
-		),
-		"data: [DONE]",
+		), "",
+		"data: [DONE]", "",
 	}
 }
 
@@ -192,7 +192,7 @@ func sseToolCall(id, name, arguments string) []string {
 		fmt.Sprintf(
 			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":%q,"type":"function","function":{"name":%q,"arguments":%s}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}`,
 			id, name, encodedArgs,
-		),
-		"data: [DONE]",
+		), "",
+		"data: [DONE]", "",
 	}
 }

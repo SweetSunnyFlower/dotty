@@ -4,13 +4,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/google/uuid"
 	"go.laravel.com/db"
+	"go.laravel.com/mailtest"
 
 	"app/actions"
-	"app/support/queue"
 )
 
 func TestBotWorkerRunsToolLoopAndPersistsReport(t *testing.T) {
@@ -22,25 +20,13 @@ func TestBotWorkerRunsToolLoopAndPersistsReport(t *testing.T) {
 		return http.StatusOK, sseText("根任务已经完成。", "stop", 22, 9)
 	})
 	client := newAgentClient(t, fake.Server.URL)
-	ensureTestQueue(t, client)
 	userID := createUser(t, client, "worker@example.com")
 	workspaceID := createWorkspace(t, client, userID, "后台办公室")
 	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
 	botID := createBot(t, client, workspaceID, departmentID, "研究员")
 	taskID := createTask(t, client, workspaceID, botID, "根任务", "backlog", "")
 
-	job := queue.Job{
-		ID: uuid.NewString(), Name: "bot-run",
-		Data:       db.NewJSON(map[string]any{"taskId": taskID}),
-		RetryLimit: 2, RetryDelay: 5, RetryBackoff: true,
-	}
-	output, retryErr := actions.ProcessBotJob(client.Context(), job)
-	if retryErr != nil {
-		t.Fatal(retryErr)
-	}
-	if got, _ := output.(map[string]any)["status"]; got != "done" {
-		t.Fatalf("job output = %#v", output)
-	}
+	client.Attempt(actions.RunBotTask{TaskID: taskID}).AssertSucceeded()
 
 	root, err := db.SelectOne[struct {
 		Status string                  `db:"status"`
@@ -76,7 +62,7 @@ func TestBotWorkerRunsToolLoopAndPersistsReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.Status != "completed" || run.Steps != 2 || run.JobID == nil || *run.JobID != job.ID {
+	if run.Status != "completed" || run.Steps != 2 || run.JobID == nil || *run.JobID == "" {
 		t.Fatalf("run = %#v", run)
 	}
 
@@ -91,6 +77,14 @@ func TestBotWorkerRunsToolLoopAndPersistsReport(t *testing.T) {
 	if err != nil || !strings.HasPrefix(report.UIID, "task-"+taskID+"-") {
 		t.Fatalf("report ui_id=%q err=%v", report.UIID, err)
 	}
+	usage, err := db.SelectOne[float64](client.Context(),
+		`select coalesce(sum(cost_cents), 0)::float8 from ai_usage
+		 where workspace_id = cast(? as uuid) and kind = 'run'`,
+		workspaceID,
+	)
+	if err != nil || usage <= 0 {
+		t.Fatalf("run usage=%f err=%v", usage, err)
+	}
 }
 
 func TestBotWorkerReturnsRetryableDeepSeekFailure(t *testing.T) {
@@ -104,14 +98,9 @@ func TestBotWorkerReturnsRetryableDeepSeekFailure(t *testing.T) {
 	botID := createBot(t, client, workspaceID, departmentID, "研究员")
 	taskID := createTask(t, client, workspaceID, botID, "会失败的任务", "backlog", "")
 
-	job := queue.Job{
-		ID: uuid.NewString(), Name: "bot-run",
-		Data:       db.NewJSON(map[string]any{"taskId": taskID}),
-		RetryLimit: 2, RetryDelay: 5, RetryBackoff: true,
-	}
-	_, retryErr := actions.ProcessBotJob(client.Context(), job)
-	if retryErr == nil {
-		t.Fatal("expected a retryable error")
+	result := client.Attempt(actions.RunBotTask{TaskID: taskID}).AssertFailed()
+	if !result.Retryable {
+		t.Fatal("expected a retryable failure")
 	}
 	status, err := db.SelectOne[string](client.Context(),
 		`select status::text from tasks where id = cast(? as uuid)`, taskID)
@@ -128,7 +117,7 @@ func TestBotWorkerReturnsRetryableDeepSeekFailure(t *testing.T) {
 	}
 }
 
-func TestAskUserPausesWorkerUntilInboxAnswer(t *testing.T) {
+func TestAskUserSuspendsAndResumesFromInboxAnswer(t *testing.T) {
 	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
 		if call == 1 {
 			return http.StatusOK, sseToolCall("call_ask", "ask_user",
@@ -143,50 +132,45 @@ func TestAskUserPausesWorkerUntilInboxAnswer(t *testing.T) {
 	botID := createBot(t, client, workspaceID, departmentID, "研究员")
 	taskID := createTask(t, client, workspaceID, botID, "需要选择的任务", "backlog", "")
 
-	job := queue.Job{
-		ID: uuid.NewString(), Name: "bot-run",
-		Data:       db.NewJSON(map[string]any{"taskId": taskID}),
-		RetryLimit: 2, RetryDelay: 5, RetryBackoff: true,
+	client.Attempt(actions.RunBotTask{TaskID: taskID}).AssertSucceeded()
+	if len(fake.Bodies) != 1 {
+		t.Fatalf("DeepSeek calls = %d, want 1 before answer", len(fake.Bodies))
 	}
-	resultCh := make(chan error, 1)
-	go func() {
-		_, err := actions.ProcessBotJob(client.Context(), job)
-		resultCh <- err
-	}()
 
-	var itemID string
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		id, err := db.SelectOne[string](client.Context(),
-			`select id::text from inbox_items
-			 where task_id = cast(? as uuid) and kind = 'question' and status = 'pending'
-			 limit 1`,
-			taskID,
-		)
-		if err == nil && id != "" {
-			itemID = id
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if itemID == "" {
-		t.Fatal("question inbox item was not created")
-	}
-	if _, err := db.Exec(client.Context(),
-		`update inbox_items set status = 'answered', answer = '选 A', decided_via = 'web', decided_at = now()
-		 where id = cast(? as uuid)`,
-		itemID,
-	); err != nil {
+	item, err := db.SelectOne[struct {
+		ID          string  `db:"id"`
+		ResumeJobID *string `db:"resume_job_id"`
+		Status      string  `db:"status"`
+	}](client.Context(),
+		`select id::text, resume_job_id, status::text from inbox_items
+		 where task_id = cast(? as uuid) and kind = 'question' and status = 'pending'
+		 limit 1`,
+		taskID,
+	)
+	if err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case err := <-resultCh:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("worker did not resume after answer")
+	state, err := db.SelectOne[string](client.Context(),
+		`select coalesce(agent_state::text, '') from runs where task_id = cast(? as uuid)`, taskID)
+	if err != nil || state == "" {
+		t.Fatalf("run state was not persisted: %q, %v", state, err)
 	}
+	answerURI := "/api/v1/inbox/" + item.ID + "/answer"
+	signed(client, userID, http.MethodPost, answerURI).
+		PostJSON(answerURI, map[string]any{"answer": "选 A"}).AssertOK()
+	resume, err := db.SelectOne[struct {
+		Status      string  `db:"status"`
+		ResumeJobID *string `db:"resume_job_id"`
+	}](client.Context(),
+		`select status::text, resume_job_id from inbox_items where id = cast(? as uuid)`, item.ID)
+	if err != nil || resume.Status != "answered" || resume.ResumeJobID == nil || *resume.ResumeJobID == "" {
+		t.Fatalf("answered inbox=%#v err=%v", resume, err)
+	}
+	client.Attempt(actions.RunBotTask{TaskID: taskID, ResumeItemID: item.ID}).AssertSucceeded()
+	if len(fake.Bodies) != 2 {
+		t.Fatalf("DeepSeek calls = %d, want 2 after resume", len(fake.Bodies))
+	}
+
 	status, err := db.SelectOne[string](client.Context(),
 		`select status::text from tasks where id = cast(? as uuid)`, taskID)
 	if err != nil || status != "done" {
@@ -199,5 +183,134 @@ func TestAskUserPausesWorkerUntilInboxAnswer(t *testing.T) {
 	)
 	if err != nil || answered != 1 {
 		t.Fatalf("inbox_answered count=%d err=%v", answered, err)
+	}
+}
+
+func TestSendEmailApprovalSuspendsThenExecutesEditedPayload(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		if call == 1 {
+			return http.StatusOK, sseToolCall("call_email", "send_email",
+				`{"to":"recipient@example.com","subject":"旧主题","text":"邮件正文"}`)
+		}
+		return http.StatusOK, sseText("邮件已经发送。", "stop", 24, 8)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	sent := mailtest.New(client)
+
+	userID := createUser(t, client, "worker-email@example.com")
+	workspaceID := createWorkspace(t, client, userID, "邮件办公室")
+	departmentID := createDepartment(t, client, workspaceID, "助理部", 1)
+	botID := createBot(t, client, workspaceID, departmentID, "助理")
+	if _, err := db.Exec(client.Context(),
+		`update bots set tool_keys = array['email.send']::text[] where id = cast(? as uuid)`,
+		botID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	taskID := createTask(t, client, workspaceID, botID, "发送邮件", "backlog", "")
+	client.Attempt(actions.RunBotTask{TaskID: taskID}).AssertSucceeded()
+	if count := len(sent.Emails()); count != 0 {
+		t.Fatalf("mail sent before approval: %d", count)
+	}
+	itemID, err := db.SelectOne[string](client.Context(),
+		`select id::text from inbox_items
+		 where task_id = cast(? as uuid) and kind = 'approval' and status = 'pending'`,
+		taskID,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvalURI := "/api/v1/inbox/" + itemID + "/approval"
+	signed(client, userID, http.MethodPost, approvalURI).PostJSON(approvalURI, map[string]any{
+		"decision": "approve",
+		"edits":    []map[string]string{{"to": "approved@example.com"}},
+	}).AssertOK()
+	resumeJobID, err := db.SelectOne[string](client.Context(),
+		`select resume_job_id from inbox_items where id = cast(? as uuid)`, itemID)
+	if err != nil || resumeJobID == "" {
+		t.Fatalf("resume_job_id=%q err=%v", resumeJobID, err)
+	}
+	client.Attempt(actions.RunBotTask{TaskID: taskID, ResumeItemID: itemID}).AssertSucceeded()
+	emails := sent.Emails()
+	if len(emails) != 1 {
+		t.Fatalf("mail sends = %d, want 1", len(emails))
+	}
+	if !emails[0].HasTo("approved@example.com") || emails[0].Subject != "旧主题" {
+		t.Fatalf("mail = %#v", emails[0])
+	}
+	approved, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from activity
+		 where task_id = cast(? as uuid) and type = 'inbox_approved'`, taskID)
+	if err != nil || approved != 1 {
+		t.Fatalf("inbox_approved count=%d err=%v", approved, err)
+	}
+}
+
+func TestBotWorkerRespectsZeroDailySpendCap(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		return http.StatusOK, sseText("不应被调用", "stop", 10, 5)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	userID := createUser(t, client, "worker-cap@example.com")
+	workspaceID := createWorkspace(t, client, userID, "限额办公室")
+	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
+	botID := createBot(t, client, workspaceID, departmentID, "研究员")
+	taskID := createTask(t, client, workspaceID, botID, "超限任务", "backlog", "")
+	if _, err := db.Exec(client.Context(),
+		`update workspaces set daily_spend_cap_cents = 0 where id = cast(? as uuid)`, workspaceID); err != nil {
+		t.Fatal(err)
+	}
+	client.Attempt(actions.RunBotTask{TaskID: taskID}).AssertSucceeded()
+	if fake.calls != 0 {
+		t.Fatalf("DeepSeek calls = %d, want 0", fake.calls)
+	}
+	count, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from ai_usage where workspace_id = cast(? as uuid)`, workspaceID)
+	if err != nil || count != 0 {
+		t.Fatalf("usage rows=%d err=%v", count, err)
+	}
+}
+
+func TestExpiredQuestionResumesWithoutBlockingWorker(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		if call == 1 {
+			return http.StatusOK, sseToolCall("call_timeout", "ask_user",
+				`{"question":"是否继续？","context":"超时测试"}`)
+		}
+		return http.StatusOK, sseText("未收到答复，已结束。", "stop", 18, 6)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	userID := createUser(t, client, "worker-expire@example.com")
+	workspaceID := createWorkspace(t, client, userID, "超时办公室")
+	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
+	botID := createBot(t, client, workspaceID, departmentID, "研究员")
+	taskID := createTask(t, client, workspaceID, botID, "等待回答的任务", "backlog", "")
+	client.Attempt(actions.RunBotTask{TaskID: taskID}).AssertSucceeded()
+	if _, err := db.Exec(client.Context(),
+		`update inbox_items set created_at = now() - interval '73 hours'
+		 where task_id = cast(? as uuid) and kind = 'question'`,
+		taskID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := actions.ExpireStaleInbox(client.Context())
+	if err != nil || expired != 1 {
+		t.Fatalf("expired=%d err=%v", expired, err)
+	}
+	item, err := db.SelectOne[struct {
+		ID          string `db:"id"`
+		Status      string `db:"status"`
+		ResumeJobID string `db:"resume_job_id"`
+	}](client.Context(),
+		`select id::text, status::text, resume_job_id from inbox_items
+		 where task_id = cast(? as uuid) and kind = 'question'`, taskID)
+	if err != nil || item.Status != "expired" || item.ResumeJobID == "" {
+		t.Fatalf("item=%#v err=%v", item, err)
+	}
+	client.Attempt(actions.RunBotTask{TaskID: taskID, ResumeItemID: item.ID}).AssertSucceeded()
+	status, err := db.SelectOne[string](client.Context(),
+		`select status::text from tasks where id = cast(? as uuid)`, taskID)
+	if err != nil || status != "done" {
+		t.Fatalf("task status=%q err=%v", status, err)
 	}
 }

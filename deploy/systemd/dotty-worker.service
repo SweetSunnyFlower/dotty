@@ -1,5 +1,5 @@
 [Unit]
-Description=Dotty background worker
+Description=Dotty queue worker
 After=network-online.target postgresql.service docker.service
 Wants=network-online.target
 
@@ -10,7 +10,7 @@ Group=dotty
 WorkingDirectory=/opt/dotty
 EnvironmentFile=/opt/dotty/.env
 Environment=APP_ENV=production
-ExecStart=/opt/dotty/app worker
+ExecStart=/opt/dotty/app queue:work --concurrency=3 --sleep=1
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

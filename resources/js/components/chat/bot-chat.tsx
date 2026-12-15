@@ -1,20 +1,28 @@
 'use client';
 
-import { useEffect, useRef, useState, useTransition } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { router, usePage } from '@inertiajs/react';
 import { Chat, useChat } from '@ai-sdk/react';
-import { useQuery } from '@tanstack/react-query';
-import { DefaultChatTransport } from 'ai';
-import { ArrowUp, ClipboardList, NotebookPen, RotateCcw, Search, Square, SquarePen } from 'lucide-react';
+import { DefaultChatTransport, type UIMessage } from 'ai';
+import {
+    ArrowUp,
+    ClipboardList,
+    Download,
+    NotebookPen,
+    RotateCcw,
+    Search,
+    Square,
+    SquarePen,
+    Terminal,
+} from 'lucide-react';
 import { describeAppTool, isAppTool } from '@/lib/integrations/tool-labels';
 import { toast } from 'sonner';
 import { Streamdown } from 'streamdown';
-import { loadThread, startNewChat, type ThreadMessage } from '@/app/(routes)/workspace/chat-actions';
-import { csrfHeaders } from '@/lib/api';
+import { csrfHeaders } from '@/lib/csrf';
 import { BotAvatar } from '@/components/office/bot-avatar';
 import { InboxCard } from '@/components/inbox/inbox-card';
 import { useOffice } from '@/components/office/office-provider';
 import { Bubble, BubbleContent } from '@/components/ui/bubble';
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from '@/components/ui/input-group';
 import { Message, MessageAvatar, MessageContent } from '@/components/ui/message';
 import {
     MessageScroller,
@@ -29,6 +37,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import type { Bot } from '@/lib/office/types';
+import type { ChatThreadProp } from '@/lib/office/types';
 import { LoadingLabel, Skeleton } from '@/components/ui/skeleton';
 import { mergeThreadMessages } from '@/lib/chat/merge-thread';
 
@@ -52,23 +61,32 @@ const VISIBLE_LIMIT = 40;
 /** Chat instances by bot id — module-level so they survive tab switches and drawer close/open. */
 const chats = new Map<string, Chat<ThreadMessage>>();
 /** When each bot's Chat was last filled from the saved thread (query `dataUpdatedAt`). */
-const seededAt = new Map<string, number>();
+const seededAt = new Map<string, string>();
 
-function chatFor(botId: string) {
-    let chat = chats.get(botId);
+export type ThreadMessage = UIMessage<{ createdAt: string; divider?: boolean }>;
+
+function chatFor(workspaceId: string, botId: string) {
+    const key = `${workspaceId}:${botId}`;
+    let chat = chats.get(key);
     if (!chat) {
         chat = new Chat<ThreadMessage>({
             id: `bot-${botId}`,
             transport: new DefaultChatTransport<ThreadMessage>({
-                api: `/api/browser/v1/bots/${botId}/chat`,
+                api: `/workspace/${workspaceId}/bots/${botId}/chat`,
                 headers: csrfHeaders(),
                 // The server keeps the thread; send only the new message.
                 prepareSendMessagesRequest: ({ messages }) => ({ body: { message: messages[messages.length - 1] } }),
             }),
         });
-        chats.set(botId, chat);
+        chats.set(key, chat);
     }
     return chat;
+}
+
+function reloadThread(workspaceId: string, botId: string) {
+    const query = new URLSearchParams(window.location.search);
+    query.set('bot', botId);
+    router.reload({ data: Object.fromEntries(query), only: ['thread'], replace: true });
 }
 
 /** One continuous thread per bot. "New chat" adds a divider; the bot only remembers what's below it. */
@@ -79,38 +97,42 @@ export function BotChat({ bot }: { bot: Bot }) {
     const [showAllFor, setShowAllFor] = useState<string | null>(null);
     const [input, setInput] = useState('');
 
-    // The saved thread, cached: switching tabs or bots and coming back shows it instantly.
-    const thread = useQuery({
-        queryKey: ['thread', bot.id],
-        queryFn: async () => {
-            const res = await loadThread(bot.id);
-            if (!res.ok) throw new Error(res.error);
-            return res.messages;
-        },
-        enabled: canEdit,
-        staleTime: 60_000,
-        gcTime: Infinity,
-    });
+    const chatKey = `${snapshot.workspace.id}:${bot.id}`;
+    const threadProp = usePage<{ thread?: ChatThreadProp }>().props.thread;
+    const savedMessages = threadProp?.botId === bot.id ? threadProp.messages : undefined;
 
     // One Chat per bot, kept across mounts — a reply keeps streaming even while you're on another tab.
     const { messages, setMessages, sendMessage, status, error, stop, regenerate, clearError } = useChat<ThreadMessage>({
-        chat: chatFor(bot.id),
+        chat: chatFor(snapshot.workspace.id, bot.id),
     });
-    const loaded = thread.data !== undefined || seededAt.has(bot.id);
-    const loadError = !loaded && thread.error ? thread.error.message : null;
+    const loaded = savedMessages !== undefined || seededAt.has(chatKey);
+    const loadError = null;
+
+    useEffect(() => {
+        if (!canEdit) return;
+        reloadThread(snapshot.workspace.id, bot.id);
+    }, [bot.id, canEdit, snapshot.workspace.id]);
 
     // Show the saved thread when it (re)loads — but never swap messages out mid-reply.
     useEffect(() => {
-        if (!thread.data || status === 'submitted' || status === 'streaming') return;
-        if ((seededAt.get(bot.id) ?? -1) >= thread.dataUpdatedAt) return;
-        seededAt.set(bot.id, thread.dataUpdatedAt);
+        if (!savedMessages || status === 'submitted' || status === 'streaming') return;
+        const signature = JSON.stringify(savedMessages);
+        if (seededAt.get(chatKey) === signature) return;
+        seededAt.set(chatKey, signature);
         setMessages((current) => {
-            const next = mergeThreadMessages(current, thread.data!);
+            const next = mergeThreadMessages(current, savedMessages as unknown as ThreadMessage[]);
             return next.length === current.length && next.every((message, index) => message === current[index])
                 ? current
                 : next;
         });
-    }, [thread.data, thread.dataUpdatedAt, status, bot.id, setMessages]);
+    }, [savedMessages, status, chatKey, setMessages]);
+
+    const previousStatus = useRef(status);
+    useEffect(() => {
+        const wasBusy = previousStatus.current === 'submitted' || previousStatus.current === 'streaming';
+        if (wasBusy && status === 'ready' && canEdit) reloadThread(snapshot.workspace.id, bot.id);
+        previousStatus.current = status;
+    }, [status, canEdit, snapshot.workspace.id, bot.id]);
 
     // Like Claude: only the current conversation (below the last "New chat") is on screen, and at
     // most its last VISIBLE_LIMIT messages. Everything older is one click away.
@@ -175,15 +197,27 @@ export function BotChat({ bot }: { bot: Bot }) {
         void sendMessage({ text });
     };
 
-    const [newChatPending, startNewChatTransition] = useTransition();
-    const newChat = () =>
-        startNewChatTransition(async () => {
-            const res = await startNewChat(bot.id);
-            if (!res.ok) return void toast.error('无法开始新对话', { description: res.error });
-            setMessages((m) => [...m, res.divider]);
-            setShowAllFor(null);
-            clearError();
-        });
+    const [newChatPending, setNewChatPending] = useState(false);
+    const newChat = () => {
+        setNewChatPending(true);
+        router.post(
+            `/workspace/${snapshot.workspace.id}/bots/${bot.id}/messages/new`,
+            {},
+            {
+                preserveState: true,
+                preserveScroll: true,
+                onSuccess: () => {
+                    setShowAllFor(null);
+                    clearError();
+                },
+                onError: (errors) => {
+                    const first = Object.values(errors)[0];
+                    toast.error('无法开始新对话', { description: first ? String(first) : '请稍后重试。' });
+                },
+                onFinish: () => setNewChatPending(false),
+            },
+        );
+    };
 
     if (!canEdit) {
         return (
@@ -306,52 +340,48 @@ export function BotChat({ bot }: { bot: Bot }) {
             </MessageScrollerProvider>
 
             <form
-                className="border-t border-hairline px-3 py-2"
+                className="shrink-0 border-t border-hairline px-3 py-2.5"
                 onSubmit={(e) => {
                     e.preventDefault();
                     send();
                 }}
             >
-                <InputGroup className="h-auto min-h-10 rounded-full border-2 border-ink/60 bg-field pr-1 has-[[data-slot=input-group-control]:focus-visible]:border-ink">
-                    <InputGroupTextarea
+                <div className="flex h-12 items-center gap-2 rounded-full border-2 border-ink/60 bg-field py-1 pr-1 pl-3 transition-colors focus-within:border-ink">
+                    <input
+                        type="text"
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
                         onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                                 e.preventDefault();
                                 send();
                             }
                         }}
-                        rows={1}
                         maxLength={4000}
                         placeholder={`给 ${bot.name} 发消息…`}
-                        aria-label={`给 ${bot.name} 发消息（Enter 发送，Shift+Enter 换行）`}
-                        className="field-sizing-content max-h-24 min-h-9 py-2 pl-4 text-[14px] leading-5"
+                        aria-label={`给 ${bot.name} 发消息（Enter 发送）`}
+                        className="h-full min-w-0 flex-1 truncate bg-transparent text-[14px] leading-5 text-ink outline-none placeholder:text-ink-muted"
                     />
-                    <InputGroupAddon align="inline-end" className="self-end pb-1">
-                        {busy ? (
-                            <InputGroupButton
-                                size="icon-sm"
-                                variant="outline"
-                                className="rounded-full border-2 border-ink"
-                                aria-label="停止"
-                                onClick={() => void stop()}
-                            >
-                                <Square className="size-3 fill-current" />
-                            </InputGroupButton>
-                        ) : (
-                            <InputGroupButton
-                                type="submit"
-                                size="icon-sm"
-                                disabled={!input.trim()}
-                                className="rounded-full border-2 border-ink bg-[#1d6ff4] text-white hover:bg-[#1a62d8] hover:text-white"
-                                aria-label="发送"
-                            >
-                                <ArrowUp className="size-4" strokeWidth={3} />
-                            </InputGroupButton>
-                        )}
-                    </InputGroupAddon>
-                </InputGroup>
+                    {busy ? (
+                        <button
+                            type="button"
+                            onClick={() => void stop()}
+                            aria-label="停止"
+                            className="grid size-9 shrink-0 place-items-center rounded-full border-2 border-ink bg-panel text-ink transition-colors hover:bg-panel-sunken"
+                        >
+                            <Square className="size-3.5 fill-current" />
+                        </button>
+                    ) : (
+                        <button
+                            type="submit"
+                            disabled={!input.trim()}
+                            aria-label="发送"
+                            className="grid size-9 shrink-0 place-items-center rounded-full border-2 border-ink bg-[#1d6ff4] text-white transition-colors hover:bg-[#1a62d8] disabled:opacity-40"
+                        >
+                            <ArrowUp className="size-4" strokeWidth={3} />
+                        </button>
+                    )}
+                </div>
             </form>
         </div>
     );
@@ -477,7 +507,13 @@ function memoryNote(messages: ThreadMessage[]) {
     return lastDivider ? `将记住 ${formatWhen(lastDivider.metadata!.createdAt)} 之后的内容` : '将记住整段对话';
 }
 
-type ToolPart = { type: string; state: string; input?: Record<string, unknown>; output?: Record<string, unknown> };
+type ToolPart = {
+    type: string;
+    state: string;
+    input?: Record<string, unknown>;
+    output?: Record<string, unknown>;
+    errorText?: string;
+};
 
 function textValue(value: unknown, fallback = '') {
     return typeof value === 'string' || typeof value === 'number' ? String(value) : fallback;
@@ -487,6 +523,7 @@ function textValue(value: unknown, fallback = '') {
 function ToolChip({ part }: { part: ToolPart }) {
     const name = part.type.slice('tool-'.length);
     if (isAppTool(name)) return <AppToolChip name={name} part={part} />;
+    if (name === 'run_sandbox_task') return <SandboxToolChip part={part} />;
     const done = part.state === 'output-available';
     const failed = part.state === 'output-error' || (done && part.output?.ok === false);
     let label: string;
@@ -527,6 +564,45 @@ function ToolChip({ part }: { part: ToolPart }) {
             <MarkerIcon>{done || failed ? <Icon className="size-3.5" /> : <Spinner className="size-3.5" />}</MarkerIcon>
             <MarkerContent className={cn(!done && !failed && 'shimmer')}>{label}</MarkerContent>
         </Marker>
+    );
+}
+
+function SandboxToolChip({ part }: { part: ToolPart }) {
+    const done = part.state === 'output-available';
+    const failed = part.state === 'output-error' || (done && part.output?.ok === false);
+    const fileCount = typeof part.output?.fileCount === 'number' ? part.output.fileCount : 0;
+    const downloadUrl = textValue(part.output?.downloadUrl);
+    const summary = textValue(part.output?.summary);
+    const label = failed
+        ? `沙箱执行失败：${textValue(part.output?.error ?? part.errorText, '错误')}`
+        : done
+          ? fileCount > 0
+              ? `沙箱执行完成 · ${fileCount} 个文件`
+              : '沙箱执行完成'
+          : '正在沙箱中执行…';
+    return (
+        <div className="flex flex-wrap items-center gap-2">
+            <Marker
+                role={done || failed ? undefined : 'status'}
+                title={summary || undefined}
+                className={cn('font-mono text-[12px]', failed ? 'text-[#b5473f]' : 'text-ink-muted')}
+            >
+                <MarkerIcon>
+                    {done || failed ? <Terminal className="size-3.5" /> : <Spinner className="size-3.5" />}
+                </MarkerIcon>
+                <MarkerContent>{label}</MarkerContent>
+            </Marker>
+            {done && !failed && downloadUrl ? (
+                <a
+                    href={downloadUrl}
+                    download
+                    className="inline-flex h-7 items-center gap-1 rounded-full border border-hairline bg-panel-sunken px-2.5 font-mono text-[11.5px] text-ink-muted transition-colors hover:text-ink"
+                >
+                    <Download className="size-3.5" />
+                    下载产物
+                </a>
+            ) : null}
+        </div>
     );
 }
 

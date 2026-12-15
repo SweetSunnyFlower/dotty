@@ -1,10 +1,9 @@
 'use client';
 
-import { useMemo, useState, useTransition } from 'react';
+import { useMemo, useState } from 'react';
+import { router } from '@inertiajs/react';
 import { GitPullRequest, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
-import { setTaskStatus } from '@/app/(routes)/workspace/task-actions';
-import { retryTask } from '@/app/(routes)/workspace/team-actions';
 import { cn } from '@/lib/utils';
 import { sourceLabel, STATUS_META } from '@/lib/office/status';
 import type { Bot, Task, TaskStatus } from '@/lib/office/types';
@@ -43,7 +42,6 @@ export function BoardView({
     onSelectTask: (id: string) => void;
 }) {
     const { snapshot, canEdit } = useOffice();
-    const { refreshOffice } = useOffice();
     const botById = useMemo(() => new Map(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
     const [columns, setColumns] = useState<Record<string, Task[]>>(() => toColumns(snapshot.tasks));
     // Live updates (Realtime → refreshOffice) bring new tasks: rebuild the columns from them.
@@ -83,14 +81,28 @@ export function BoardView({
         );
         if (!moved || !canEdit) return;
         const { id, to } = moved;
-        void setTaskStatus(id, to).then((res) => {
-            if (!res.ok) {
-                toast.error('移动任务失败', { description: res.error });
-                setColumns(toColumns(snapshot.tasks));
-            } else {
-                void refreshOffice();
-            }
-        });
+        const from = before.get(id);
+        const allowed = (from === 'backlog' && to === 'done') || (from === 'done' && to === 'backlog');
+        if (!allowed) {
+            setColumns(toColumns(snapshot.tasks));
+            toast.info('这个状态由系统维护', {
+                description: '可以把待处理任务标记为完成，或把已完成任务重新放回待处理队列。',
+            });
+            return;
+        }
+        router.patch(
+            `/workspace/${snapshot.workspace.id}/tasks/${id}/status`,
+            { status: to },
+            {
+                preserveState: true,
+                preserveScroll: true,
+                onError: (errors) => {
+                    const first = Object.values(errors)[0];
+                    toast.error('移动任务失败', { description: first ? String(first) : '请稍后重试。' });
+                    setColumns(toColumns(snapshot.tasks));
+                },
+            },
+        );
     };
 
     return (
@@ -120,8 +132,12 @@ export function BoardView({
                                     <KanbanItem
                                         key={task.id}
                                         value={task.id}
-                                        asHandle
-                                        className="cursor-grab rounded-[12px] active:cursor-grabbing"
+                                        asHandle={canEdit && task.status !== 'doing' && task.status !== 'waiting_on_me'}
+                                        className={
+                                            canEdit && task.status !== 'doing' && task.status !== 'waiting_on_me'
+                                                ? 'cursor-grab rounded-[12px] active:cursor-grabbing'
+                                                : 'rounded-[12px]'
+                                        }
                                     >
                                         <TaskCard
                                             task={task}
@@ -159,8 +175,8 @@ export function RetryButton({
     label?: string;
     quiet?: boolean;
 }) {
-    const { refreshOffice } = useOffice();
-    const [pending, startTransition] = useTransition();
+    const { snapshot } = useOffice();
+    const [pending, setPending] = useState(false);
     return (
         <button
             type="button"
@@ -168,15 +184,23 @@ export function RetryButton({
             onPointerDown={(e) => e.stopPropagation()} // don't start a card drag
             onClick={(e) => {
                 e.stopPropagation(); // don't open the task panel
-                startTransition(async () => {
-                    const res = await retryTask(taskId);
-                    if (!res.ok)
-                        (quiet ? toast.info : toast.error)(quiet ? '未重新启动' : '重试失败', {
-                            description: res.error,
-                        });
-                    else toast.success('已重新启动，Bot 正在继续处理');
-                    void refreshOffice();
-                });
+                setPending(true);
+                router.post(
+                    `/workspace/${snapshot.workspace.id}/tasks/${taskId}/retry`,
+                    {},
+                    {
+                        preserveState: true,
+                        preserveScroll: true,
+                        onSuccess: () => toast.success('已重新启动，Bot 正在继续处理'),
+                        onError: (errors) => {
+                            const first = Object.values(errors)[0];
+                            (quiet ? toast.info : toast.error)(quiet ? '未重新启动' : '重试失败', {
+                                description: first ? String(first) : '请稍后重试。',
+                            });
+                        },
+                        onFinish: () => setPending(false),
+                    },
+                );
             }}
             className={cn(
                 'fn-pill mt-2 px-2.5 py-0.5 text-[11.5px]',

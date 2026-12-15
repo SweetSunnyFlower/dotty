@@ -1,43 +1,48 @@
 package chat
 
 import (
+	"context"
 	"net/http"
-	"time"
 
 	"github.com/google/uuid"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 	"go.laravel.com/web"
 
+	"app/actions"
+	"app/models"
 	"app/support/api"
-	"app/support/backendauth"
 )
 
-type threadRow struct {
-	ID        string                    `db:"id"`
-	UIID      *string                   `db:"ui_id"`
-	Role      string                    `db:"role"`
-	Kind      string                    `db:"kind"`
-	Parts     db.JSON[[]map[string]any] `db:"parts"`
-	CreatedAt time.Time                 `db:"created_at"`
+func Thread(r *web.Request) *web.Response {
+	messages, err := LoadThread(r, r.PathValue("bot"))
+	if err != nil {
+		if db.IsNotFound(err) {
+			return api.Error(http.StatusNotFound, "Bot 不存在。")
+		}
+		return web.Fail(err)
+	}
+	return web.JSON(map[string]any{"ok": true, "messages": messages})
 }
 
-func Thread(r *web.Request) *web.Response {
-	botID := r.PathValue("bot")
+func LoadThread(ctx context.Context, botID string) ([]map[string]any, error) {
 	if _, err := uuid.Parse(botID); err != nil {
-		return api.Error(http.StatusNotFound, "Bot 不存在。")
+		return nil, &db.NotFoundError{Table: "bots"}
 	}
-	rows, err := db.Select[threadRow](r,
-		`select m.id::text, m.ui_id, m.role::text, m.kind, m.parts, m.created_at
-		 from messages m
-		 join bots b on b.id = m.bot_id
-		 join workspaces w on w.id = b.workspace_id
-		 where m.bot_id = cast(? as uuid) and w.owner_id = cast(? as uuid)
-		 order by m.created_at desc
-		 limit 200`,
-		botID, backendauth.UserID(r),
-	)
+	bot, err := model.Find[models.Bot](ctx, botID)
 	if err != nil {
-		return web.Fail(err)
+		return nil, err
+	}
+	if _, err := actions.AuthorizeWorkspace(ctx, bot.WorkspaceID); err != nil {
+		return nil, err
+	}
+	rows, err := model.Query[models.Message]().
+		WhereEq("bot_id", botID).
+		Latest("created_at").
+		Limit(200).
+		Get(ctx)
+	if err != nil {
+		return nil, err
 	}
 	messages := make([]map[string]any, 0, len(rows))
 	for index := len(rows) - 1; index >= 0; index-- {
@@ -56,44 +61,38 @@ func Thread(r *web.Request) *web.Response {
 			"id": id, "role": row.Role, "parts": parts, "metadata": metadata,
 		})
 	}
-	return web.JSON(map[string]any{"ok": true, "messages": messages})
+	return messages, nil
 }
 
 func StartThread(r *web.Request) *web.Response {
 	botID := r.PathValue("bot")
 	if _, err := uuid.Parse(botID); err != nil {
-		return api.Error(http.StatusNotFound, "Bot 不存在。")
+		return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
 	}
-	bots, err := db.Select[string](r,
-		`select b.workspace_id::text
-		 from bots b
-		 join workspaces w on w.id = b.workspace_id
-		 where b.id = cast(? as uuid) and w.owner_id = cast(? as uuid)`,
-		botID, backendauth.UserID(r),
-	)
+	bot, err := model.Find[models.Bot](r, botID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "Bot 不存在，或者你没有访问权限。", "")
+		}
 		return web.Fail(err)
 	}
-	if len(bots) == 0 {
-		return api.Error(http.StatusNotFound, "Bot 不存在，或者你没有访问权限。")
-	}
-	created, err := db.Select[struct {
-		ID        string    `db:"id"`
-		CreatedAt time.Time `db:"created_at"`
-	}](r,
-		`insert into messages (workspace_id, bot_id, role, kind, parts, channel)
-		 values (cast(? as uuid), cast(? as uuid), 'system', 'divider', '[]'::jsonb, 'web')
-		 returning id::text, created_at`,
-		bots[0], botID,
-	)
-	if err != nil {
+	if _, err := actions.AuthorizeWorkspace(r, bot.WorkspaceID); err != nil {
 		return web.Fail(err)
 	}
-	return web.JSON(map[string]any{
+	divider := models.Message{
+		WorkspaceID: bot.WorkspaceID, BotID: bot.ID, Role: "system", Kind: "divider",
+		Parts: db.NewJSON([]map[string]any{}), Channel: "web",
+	}
+	if err := model.Create(r, &divider); err != nil {
+		return web.Fail(err)
+	}
+	botIDCopy := bot.ID
+	actions.BroadcastWorkspaceChange(r, bot.WorkspaceID, "messages", "created", &botIDCopy, nil)
+	return api.RequestSuccess(r, map[string]any{
 		"ok": true,
 		"divider": map[string]any{
-			"id": created[0].ID, "role": "system", "parts": []map[string]any{},
-			"metadata": map[string]any{"createdAt": created[0].CreatedAt, "divider": true},
+			"id": divider.ID, "role": "system", "parts": []map[string]any{},
+			"metadata": map[string]any{"createdAt": divider.CreatedAt, "divider": true},
 		},
-	})
+	}, "", "")
 }

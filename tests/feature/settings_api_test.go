@@ -1,8 +1,10 @@
 package feature_test
 
 import (
+	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"go.laravel.com/db"
 )
@@ -16,16 +18,13 @@ func TestWorkspaceSettingsReadUpdateAndDelete(t *testing.T) {
 	taskID := createTask(t, client, workspaceID, botID, "测试任务", "doing", "")
 
 	if _, err := db.Exec(client.Context(),
-		`insert into runs (workspace_id, task_id, bot_id, status, cost_cents, started_at)
-		 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), 'completed', 125.5, now())`,
-		workspaceID, taskID, botID,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(client.Context(),
-		`insert into code_runs (workspace_id, task_id, bot_id, repo, instructions, status, cost_cents)
-		 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), 'acme/app', 'test', 'succeeded', 75.25)`,
-		workspaceID, taskID, botID,
+		`insert into ai_usage (
+		   workspace_id, kind, reference_id, idempotency_key, model,
+		   input_tokens, output_tokens, cost_cents, created_at
+		 ) values
+		   (cast(? as uuid), 'run', ?, 'settings-test-run', 'deepseek-chat', 100, 50, 125.5, now()),
+		   (cast(? as uuid), 'code', ?, 'settings-test-code', 'deepseek-chat', 0, 0, 75.25, now())`,
+		workspaceID, taskID, workspaceID, taskID,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -101,4 +100,79 @@ func TestWorkspaceSettingsAreOwnerScoped(t *testing.T) {
 			"dailyEngineeringCap": 1, "dailyTaskCap": 1, "timezone": "UTC",
 		}).
 		AssertNotFound()
+}
+
+func TestDailyUsageResetsAtUserLocalMidnight(t *testing.T) {
+	client := newBackendClient(t)
+	userID := createUser(t, client, "timezone@example.com")
+	workspaceID := createWorkspace(t, client, userID, "时区办公室")
+	if _, err := db.Exec(client.Context(),
+		`insert into profiles (user_id, timezone) values (cast(? as uuid), 'Asia/Shanghai')
+		 on conflict (user_id) do update set timezone = excluded.timezone`,
+		userID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	beforeMidnight := time.Date(2026, 12, 14, 15, 59, 0, 0, time.UTC)
+	afterMidnight := time.Date(2026, 12, 14, 16, 1, 0, 0, time.UTC)
+	if _, err := db.Exec(client.Context(),
+		`insert into ai_usage (
+		   workspace_id, kind, reference_id, idempotency_key, model, input_tokens, output_tokens, cost_cents, created_at
+		 ) values
+		   (cast(? as uuid), 'chat', 'old', 'tz-old', 'deepseek-chat', 1, 1, 300, ?),
+		   (cast(? as uuid), 'run', 'new', 'tz-new', 'deepseek-chat', 1, 1, 20, ?)`,
+		workspaceID, beforeMidnight, workspaceID, afterMidnight,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(client.Context(),
+		`insert into tasks (workspace_id, title, created_at) values
+		   (cast(? as uuid), '旧任务', ?),
+		   (cast(? as uuid), '新任务', ?)`,
+		workspaceID, beforeMidnight, workspaceID, afterMidnight,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	client.TravelTo(time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC))
+	uri := "/api/v1/workspaces/" + workspaceID + "/settings"
+	signed(client, userID, http.MethodGet, uri).GetJSON(uri).
+		AssertOK().
+		AssertJSONPath("settings.timezone", "Asia/Shanghai").
+		AssertJSONPath("settings.today.spentCents", 20.0).
+		AssertJSONPath("settings.today.tasks", 1)
+}
+
+func TestWorkspaceDeletionCascadesStarterBuilding(t *testing.T) {
+	client := newBackendClient(t)
+	userID := createUser(t, client, "starter-delete@example.com")
+	var workspaceID string
+	if err := db.Transaction(client.Context(), func(ctx context.Context) error {
+		if _, err := db.Exec(ctx, `select set_config('app.user_id', ?, true)`, userID); err != nil {
+			return err
+		}
+		id, err := db.SelectOne[string](ctx,
+			`select public.create_workspace(p_name => ?, p_icon => '🚀')::text`, "带总控的办公室")
+		workspaceID = id
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from bots where workspace_id = cast(? as uuid)`, workspaceID); err != nil || count != 7 {
+		t.Fatalf("starter bots=%d err=%v", count, err)
+	}
+
+	uri := "/api/v1/workspaces/" + workspaceID
+	signed(client, userID, http.MethodDelete, uri).
+		DeleteJSON(uri, map[string]any{"confirmName": "带总控的办公室"}).
+		AssertOK()
+	if count, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from workspaces where id = cast(? as uuid)`, workspaceID); err != nil || count != 0 {
+		t.Fatalf("workspace count=%d err=%v", count, err)
+	}
+	if count, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from bots where workspace_id = cast(? as uuid)`, workspaceID); err != nil || count != 0 {
+		t.Fatalf("bots after cascade=%d err=%v", count, err)
+	}
 }

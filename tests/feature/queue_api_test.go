@@ -5,14 +5,14 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 
 	"app/actions"
 )
 
-func TestRetryTaskEnqueuesPgBossJob(t *testing.T) {
+func TestRetryTaskEnqueuesFrameworkJob(t *testing.T) {
 	client := newBackendClient(t)
-	ensureTestQueue(t, client)
 	userID := createUser(t, client, "retry@example.com")
 	workspaceID := createWorkspace(t, client, userID, "重试办公室")
 	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
@@ -28,26 +28,26 @@ func TestRetryTaskEnqueuesPgBossJob(t *testing.T) {
 		t.Fatalf("task status=%q err=%v", status, err)
 	}
 	job, err := db.SelectOne[struct {
-		Name  string `db:"name"`
-		Data  string `db:"data"`
-		Group string `db:"group_id"`
-		Key   string `db:"singleton_key"`
+		Name   string `db:"name"`
+		TaskID string `db:"task_id"`
 	}](client.Context(),
-		`select name, data::text, group_id, singleton_key
-		 from pgboss.job where name = 'bot-run' and data->>'taskId' = ?`,
+		`select payload::jsonb->>'job' as name, payload::jsonb->'data'->>'taskId' as task_id
+		 from jobs
+		 where payload::jsonb->>'job' = 'agents.run'
+		   and payload::jsonb->'data'->>'taskId' = ?
+		 limit 1`,
 		taskID,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if job.Name != "bot-run" || job.Group != botID || job.Key == "" {
+	if job.Name != "agents.run" || job.TaskID != taskID {
 		t.Fatalf("queued job = %#v", job)
 	}
 }
 
 func TestRunRoutineNowCreatesTaskAndQueuesWorkerJob(t *testing.T) {
 	client := newBackendClient(t)
-	ensureTestQueue(t, client)
 	userID := createUser(t, client, "run-now@example.com")
 	workspaceID := createWorkspace(t, client, userID, "例行办公室")
 	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
@@ -83,7 +83,9 @@ func TestRunRoutineNowCreatesTaskAndQueuesWorkerJob(t *testing.T) {
 		t.Fatalf("task = %#v", task)
 	}
 	count, err := db.SelectOne[int](client.Context(),
-		`select count(*)::int from pgboss.job where name = 'bot-run' and data->>'taskId' = ?`,
+		`select count(*)::int from jobs
+		 where payload::jsonb->>'job' = 'agents.run'
+		   and payload::jsonb->'data'->>'taskId' = ?`,
 		taskID,
 	)
 	if err != nil || count != 1 {
@@ -93,12 +95,11 @@ func TestRunRoutineNowCreatesTaskAndQueuesWorkerJob(t *testing.T) {
 
 func TestDispatchDueRoutinesClaimsEachSlotOnce(t *testing.T) {
 	client := newAgentClient(t, "http://127.0.0.1:1")
-	ensureTestQueue(t, client)
 	userID := createUser(t, client, "dispatch@example.com")
 	workspaceID := createWorkspace(t, client, userID, "调度办公室")
 	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
 	botID := createBot(t, client, workspaceID, departmentID, "研究员")
-	dueAt := time.Now().Add(-time.Minute)
+	dueAt := date.Now(client.Context()).Add(-time.Minute)
 	routineID, err := db.SelectOne[string](client.Context(),
 		`insert into routines (workspace_id, bot_id, name, cron, timezone, prompt, enabled, next_run_at)
 		 values (cast(? as uuid), cast(? as uuid), '每分钟任务', '* * * * *', 'UTC',
@@ -110,14 +111,14 @@ func TestDispatchDueRoutinesClaimsEachSlotOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	due, started, err := actions.DispatchDueRoutines(client.Context(), time.Now())
+	due, started, err := actions.DispatchDueRoutines(client.Context(), date.Now(client.Context()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if due != 1 || started != 1 {
 		t.Fatalf("due=%d started=%d", due, started)
 	}
-	_, secondStarted, err := actions.DispatchDueRoutines(client.Context(), time.Now())
+	_, secondStarted, err := actions.DispatchDueRoutines(client.Context(), date.Now(client.Context()))
 	if err != nil {
 		t.Fatal(err)
 	}

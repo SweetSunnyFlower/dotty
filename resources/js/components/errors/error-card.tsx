@@ -1,6 +1,7 @@
 'use client';
 
 import { RotateCcw } from 'lucide-react';
+import { Link } from '@inertiajs/react';
 import { cn } from '@/lib/utils';
 
 /** Details only in development — production errors may carry internals. */
@@ -56,9 +57,9 @@ export function ErrorCard({
                     </button>
                 ) : null}
                 {homeHref ? (
-                    <a href={homeHref} className="fn-pill px-3">
+                    <Link href={homeHref} className="fn-pill px-3">
                         返回办公室
-                    </a>
+                    </Link>
                 ) : null}
             </div>
         </div>

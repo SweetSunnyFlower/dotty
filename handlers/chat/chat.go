@@ -1,13 +1,15 @@
 package chat
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 
 	"github.com/google/uuid"
+	"go.laravel.com/validation"
+	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
 	"app/actions"
@@ -16,12 +18,22 @@ import (
 	"app/support/backendauth"
 )
 
+type incomingMessage struct {
+	ID    string           `json:"id"`
+	Role  string           `json:"role"`
+	Parts []map[string]any `json:"parts"`
+}
+
+func (f *incomingMessage) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.ID, rule.Required, rule.Max(64)).Label("消息 ID"),
+		rule.Field(&f.Role, rule.Required, rule.In("user")).Label("消息角色"),
+		rule.Field(&f.Parts, rule.Required, rule.Min(1), rule.Max(4)).Label("消息内容"),
+	)
+}
+
 type incoming struct {
-	Message struct {
-		ID    string           `json:"id"`
-		Role  string           `json:"role"`
-		Parts []map[string]any `json:"parts"`
-	} `json:"message"`
+	Message incomingMessage `json:"message"`
 }
 
 func Stream(r *web.Request) *web.Response {
@@ -29,9 +41,9 @@ func Stream(r *web.Request) *web.Response {
 	if _, err := uuid.Parse(botID); err != nil {
 		return api.Error(http.StatusNotFound, "Bot 不存在。")
 	}
-	var input incoming
-	if err := r.BindInto(&input); err != nil {
-		return api.Error(http.StatusBadRequest, "消息必须是文字，且不超过 4,000 个字符。")
+	input, err := r.Validate[incoming]()
+	if err != nil {
+		return web.Fail(err)
 	}
 	message := actions.ChatInputMessage{
 		ID: input.Message.ID, Role: input.Message.Role, Parts: input.Message.Parts,

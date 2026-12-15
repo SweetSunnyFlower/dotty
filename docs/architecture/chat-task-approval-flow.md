@@ -1,5 +1,9 @@
 # Dotty 聊天、后台任务与审批链路
 
+> [!NOTE]
+> 本文保留的是重构前 Node.js + Next.js + pg-boss + SSE 的历史设计，用于对照原实现。当前 Laravel for Go
+> 版本使用框架 Queue、Schedule、Reverb + Echo 广播和 Inertia 表单；运行方式与当前架构见根目录 README。
+
 > 本文以“查询今日金价，然后发送到邮箱”为例，说明一条消息从浏览器进入系统，到幕僚长分派任务、pg-boss worker 执行、后台请求审批、前端渲染审批卡、用户批准、最终发送邮件和回报结果的完整过程。
 >
 > 示例收件人统一使用 `recipient@example.com`，不要把真实邮箱、SMTP 授权码或 API Key 写入文档。

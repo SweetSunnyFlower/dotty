@@ -2,15 +2,17 @@ package actions
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+
+	"app/models"
 )
 
 type ToolContext struct {
@@ -23,6 +25,7 @@ type ToolContext struct {
 	TaskID       string
 	RunID        string
 	TaskTitle    string
+	TurnID       string
 }
 
 type ToolSpec struct {
@@ -36,7 +39,7 @@ type AgentTool struct {
 	Execute func(context.Context, map[string]any) (any, error)
 }
 
-func BuildNativeTools(chat *AgentContext, tc ToolContext) []AgentTool {
+func BuildNativeTools(ctx context.Context, chat *AgentContext, tc ToolContext) []AgentTool {
 	bot := chat.Bot
 	has := func(key string) bool {
 		if bot.Role == "head" {
@@ -101,17 +104,14 @@ func BuildNativeTools(chat *AgentContext, tc ToolContext) []AgentTool {
 				Parameters:  objectSchema(map[string]any{}, nil),
 			},
 			Execute: func(ctx context.Context, _ map[string]any) (any, error) {
-				notes, err := db.Select[string](ctx,
-					`select content from bot_notes where bot_id = cast(? as uuid)`,
-					bot.ID,
-				)
+				note, err := model.Query[models.BotNote]().WhereEq("bot_id", bot.ID).First(ctx)
 				if err != nil {
+					if db.IsNotFound(err) {
+						return map[string]any{"notes": ""}, nil
+					}
 					return nil, err
 				}
-				if len(notes) == 0 {
-					return map[string]any{"notes": ""}, nil
-				}
-				return map[string]any{"notes": notes[0]}, nil
+				return map[string]any{"notes": note.Content}, nil
 			},
 		})
 	}
@@ -129,11 +129,10 @@ func BuildNativeTools(chat *AgentContext, tc ToolContext) []AgentTool {
 				if utf8.RuneCountInString(content) > 20000 {
 					return map[string]any{"ok": false, "error": "笔记不能超过 20,000 个字符。"}, nil
 				}
-				_, err := db.Exec(ctx,
-					`insert into bot_notes (workspace_id, bot_id, content)
-					 values (cast(? as uuid), cast(? as uuid), ?)
-					 on conflict (bot_id) do update set content = excluded.content, updated_at = now()`,
-					bot.WorkspaceID, bot.ID, content,
+				now := date.Now(ctx)
+				_, _, err := model.UpdateOrCreate[models.BotNote](ctx,
+					db.Values{"bot_id": bot.ID},
+					db.Values{"workspace_id": bot.WorkspaceID, "content": content, "updated_at": now},
 				)
 				if err != nil {
 					return map[string]any{"ok": false, "error": "保存笔记失败，请重试。"}, nil
@@ -178,7 +177,7 @@ func BuildNativeTools(chat *AgentContext, tc ToolContext) []AgentTool {
 			},
 		})
 	}
-	return appendCapabilityTools(tools, chat, tc)
+	return appendCapabilityTools(ctx, tools, chat, tc)
 }
 
 func createAgentTask(ctx context.Context, chat *AgentContext, tc ToolContext, args map[string]any) (any, error) {
@@ -220,13 +219,32 @@ func createAgentTask(ctx context.Context, chat *AgentContext, tc ToolContext, ar
 		return map[string]any{"ok": false, "error": "你只能为自己创建任务。"}, nil
 	}
 
+	idempotencyKey := ""
+	if callID := toolCallIDFromContext(ctx); callID != "" {
+		base := tc.TaskID
+		if base == "" {
+			base = tc.TurnID
+		}
+		if base != "" {
+			idempotencyKey = truncateRunes("create_task:"+base+":"+callID, 240)
+		}
+	}
+	if idempotencyKey != "" {
+		existing, err := loadIdempotentTask(ctx, chat.Bot.WorkspaceID, idempotencyKey)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			return existing, nil
+		}
+	}
+
 	now := date.Now(ctx)
-	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	count, err := db.SelectOne[int](ctx,
-		`select count(*)::int from tasks
-		 where workspace_id = cast(? as uuid) and created_at >= ?`,
-		chat.Bot.WorkspaceID, startOfDay,
-	)
+	startOfDay := LocalDayStart(now, chat.TimeZone)
+	count, err := model.Query[models.Task]().
+		WhereEq("workspace_id", chat.Bot.WorkspaceID).
+		WhereGe("created_at", startOfDay).
+		Count(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -241,43 +259,78 @@ func createAgentTask(ctx context.Context, chat *AgentContext, tc ToolContext, ar
 	if depth > 3 {
 		return map[string]any{"ok": false, "error": "任务最多只能向下分派 3 层，这部分请自己完成。"}, nil
 	}
-	var parentTask any
+	var parentTask *string
 	if tc.ParentTaskID != "" {
-		parentTask = tc.ParentTaskID
+		parentTask = &tc.ParentTaskID
 	}
 	source := tc.Source
 	if tc.ParentTaskID != "" {
 		source = "bot"
-		if tc.ParentSource == "telegram" || tc.ParentSource == "slack" {
-			source = tc.ParentSource
-		}
 	}
 	if source == "" {
 		source = "web"
 	}
 
-	taskID, err := db.SelectOne[string](ctx,
-		`insert into tasks (
-		   workspace_id, title, body, status, assignee_bot_id, created_by_bot_id,
-		   source, parent_task_id, depth
-		 ) values (
-		   cast(? as uuid), ?, ?, 'backlog', cast(? as uuid), cast(? as uuid),
-		   cast(? as task_source), cast(? as uuid), ?
-		 ) returning id::text`,
-		chat.Bot.WorkspaceID, title, details, target.ID, chat.Bot.ID, source, parentTask, depth,
-	)
+	taskID := uuid.NewString()
+	insertValues := db.Values{
+		"id": taskID, "workspace_id": chat.Bot.WorkspaceID, "title": title, "body": details,
+		"status": "backlog", "assignee_bot_id": target.ID, "created_by_bot_id": chat.Bot.ID,
+		"source": source, "depth": depth,
+	}
+	if parentTask != nil {
+		insertValues["parent_task_id"] = *parentTask
+	}
+	if idempotencyKey != "" {
+		insertValues["idempotency_key"] = idempotencyKey
+	}
+	inserted, err := db.Table("tasks").InsertOrIgnore(ctx, insertValues)
 	if err != nil {
 		return map[string]any{"ok": false, "error": "创建任务失败，请重试。"}, nil
 	}
+	if inserted == 0 {
+		existing, loadErr := loadIdempotentTask(ctx, chat.Bot.WorkspaceID, idempotencyKey)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if existing != nil {
+			return existing, nil
+		}
+		return map[string]any{"ok": false, "error": "创建任务失败，请重试。"}, nil
+	}
+	assigneeID := target.ID
+	BroadcastWorkspaceChange(ctx, chat.Bot.WorkspaceID, "tasks", "created", &assigneeID, &taskID)
 
 	started := false
 	if _, err := EnqueueBotRun(ctx, TaskRef{
 		ID: taskID, WorkspaceID: chat.Bot.WorkspaceID, AssigneeBotID: target.ID,
-	}, ""); err == nil {
+	}); err == nil {
 		started = true
 	}
 	return map[string]any{
 		"ok": true, "taskId": taskID, "title": title, "assignee": target.Name, "started": started,
+	}, nil
+}
+
+func loadIdempotentTask(ctx context.Context, workspaceID, key string) (map[string]any, error) {
+	task, err := model.Query[models.Task]().
+		WhereEq("workspace_id", workspaceID).
+		WhereEq("idempotency_key", key).
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	assignee := ""
+	if task.AssigneeBotID != nil {
+		if bot, lookupErr := model.Find[models.Bot](ctx, *task.AssigneeBotID); lookupErr == nil {
+			assignee = bot.Name
+		}
+	}
+	return map[string]any{
+		"ok": true, "taskId": task.ID, "title": task.Title,
+		"assignee": assignee, "started": false, "idempotent": true,
 	}, nil
 }
 
@@ -330,28 +383,27 @@ func proposeRoutineTool(ctx context.Context, chat *AgentContext, tc ToolContext,
 			"tool": "propose_routine", "app": "Dotty", "label": "添加例行任务", "args": input,
 		}},
 	}
-	var taskID any
+	var taskID *string
 	if tc.TaskID != "" {
-		taskID = tc.TaskID
+		taskID = &tc.TaskID
 	}
-	var runID any
+	var runID *string
 	if tc.RunID != "" {
-		runID = tc.RunID
+		runID = &tc.RunID
 	}
-	itemID, err := db.SelectOne[string](ctx,
-		`insert into inbox_items (
-		   workspace_id, bot_id, task_id, run_id, kind, action, tool_key, title, preview, input
-		 ) values (
-		   cast(? as uuid), cast(? as uuid), cast(? as uuid), cast(? as uuid),
-		   'approval', 'create_routine', 'propose_routine', ?, cast(? as jsonb), cast(? as jsonb)
-		 ) returning id::text`,
-		chat.Bot.WorkspaceID, chat.Bot.ID, taskID, runID,
-		truncateRunes("新建例行任务："+name, 200), db.NewJSON(preview), db.NewJSON(input),
-	)
-	if err != nil {
+	action, toolKey := "create_routine", "propose_routine"
+	inputJSON := db.NewJSON(input)
+	item := models.InboxItem{
+		WorkspaceID: chat.Bot.WorkspaceID, BotID: &chat.Bot.ID, TaskID: taskID, RunID: runID,
+		Kind: "approval", Action: &action, ToolKey: &toolKey,
+		Title: truncateRunes("新建例行任务："+name, 200), Preview: db.NewJSON(preview), Input: &inputJSON,
+	}
+	if err := model.Create(ctx, &item); err != nil {
 		return map[string]any{"ok": false, "error": "暂时无法把提议放进“待我处理”。"}, nil
 	}
-	NotifyInboxItemAsync(ctx, itemID)
+	botID := chat.Bot.ID
+	BroadcastWorkspaceChange(ctx, chat.Bot.WorkspaceID, "inbox_items", "created", &botID, taskID)
+	NotifyInboxItemAsync(ctx, item.ID)
 	return map[string]any{
 		"ok":       true,
 		"proposed": name,
@@ -369,116 +421,64 @@ func askUserTool(ctx context.Context, chat *AgentContext, tc ToolContext, questi
 	if utf8.RuneCountInString(details) > 1000 {
 		details = truncateRunes(details, 1000)
 	}
-	token := uuid.NewString()
+	token := waitpointToken(ctx, tc)
 	preview := map[string]any{"text": details}
 	var itemID string
+	created := false
+	alreadyDecided := false
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
-		created, err := db.SelectOne[string](txCtx,
-			`insert into inbox_items (
-			   workspace_id, bot_id, task_id, run_id, kind, title, preview, waitpoint_token_id
-			 ) values (
-			   cast(? as uuid), cast(? as uuid), cast(? as uuid), cast(? as uuid),
-			   'question', ?, cast(? as jsonb), ?
-			 ) returning id::text`,
-			chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID, tc.RunID,
-			truncateRunes(question, 200), db.NewJSON(preview), token,
-		)
+		candidateID := uuid.NewString()
+		inserted, err := db.Table("inbox_items").InsertOrIgnore(txCtx, db.Values{
+			"id": candidateID, "workspace_id": chat.Bot.WorkspaceID, "bot_id": chat.Bot.ID,
+			"task_id": tc.TaskID, "run_id": tc.RunID, "kind": "question",
+			"title": truncateRunes(question, 200), "preview": db.NewJSON(preview), "waitpoint_token_id": token,
+		})
 		if err != nil {
 			return err
 		}
-		itemID = created
-		if _, err := db.Exec(txCtx,
-			`update tasks set status = 'waiting_on_me' where id = cast(? as uuid)`,
-			tc.TaskID,
-		); err != nil {
+		if inserted > 0 {
+			itemID = candidateID
+			created = true
+		} else {
+			existing, err := model.Query[models.InboxItem]().WhereEq("waitpoint_token_id", token).First(txCtx)
+			if err != nil {
+				return err
+			}
+			itemID = existing.ID
+			alreadyDecided = existing.Status != "pending"
+			if alreadyDecided {
+				return nil
+			}
+		}
+		if _, err := model.Query[models.Task]().WhereEq("id", tc.TaskID).Update(txCtx, db.Values{"status": "waiting_on_me"}); err != nil {
 			return err
 		}
-		if _, err := db.Exec(txCtx,
-			`update runs set status = 'waiting' where id = cast(? as uuid)`,
-			tc.RunID,
-		); err != nil {
+		if _, err := model.Query[models.Run]().WhereEq("id", tc.RunID).Update(txCtx, db.Values{"status": "waiting"}); err != nil {
 			return err
 		}
-		if _, err := db.Exec(txCtx,
-			`update bots set status = 'waiting', status_detail = ?, last_active_at = now()
-			 where id = cast(? as uuid)`,
-			truncateRunes("有问题想问你："+question, 280), chat.Bot.ID,
-		); err != nil {
+		if _, err := model.Query[models.Bot]().WhereEq("id", chat.Bot.ID).Update(txCtx, db.Values{
+			"status": "waiting", "status_detail": truncateRunes("有问题想问你："+question, 280), "last_active_at": date.Now(txCtx),
+		}); err != nil {
 			return err
 		}
-		_, err = db.Exec(txCtx,
-			`insert into activity (workspace_id, bot_id, task_id, type, summary)
-			 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), 'inbox_requested', ?)`,
-			chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID,
-			truncateRunes("有问题想问你："+question, 500),
-		)
+		if !created {
+			return nil
+		}
+		err = model.Create(txCtx, &models.Activity{
+			WorkspaceID: chat.Bot.WorkspaceID, BotID: &chat.Bot.ID, TaskID: &tc.TaskID,
+			Type: "inbox_requested", Summary: truncateRunes("有问题想问你："+question, 500),
+		})
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	NotifyInboxItemAsync(ctx, itemID)
-
-	status := "pending"
-	var answer *string
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	deadline := time.NewTimer(72 * time.Hour)
-	defer deadline.Stop()
-poll:
-	for {
-		rows, err := db.Select[struct {
-			Status string  `db:"status"`
-			Answer *string `db:"answer"`
-		}](ctx,
-			`select status::text, answer from inbox_items where id = cast(? as uuid)`,
-			itemID,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if len(rows) > 0 {
-			status = rows[0].Status
-			answer = rows[0].Answer
-			if status != "pending" {
-				break
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-deadline.C:
-			_, _ = db.Exec(ctx,
-				`update inbox_items set status = 'expired' where id = cast(? as uuid) and status = 'pending'`,
-				itemID,
-			)
-			status = "expired"
-			break poll
-		case <-ticker.C:
-		}
+	botID := chat.Bot.ID
+	BroadcastWorkspaceChange(ctx, chat.Bot.WorkspaceID, "inbox_items", "created", &botID, &tc.TaskID)
+	if created {
+		NotifyInboxItemAsync(ctx, itemID)
 	}
-
-	_, _ = db.Exec(ctx, `update tasks set status = 'doing' where id = cast(? as uuid)`, tc.TaskID)
-	_, _ = db.Exec(ctx, `update runs set status = 'running' where id = cast(? as uuid)`, tc.RunID)
-	_, _ = db.Exec(ctx,
-		`update bots set status = 'working', status_detail = ?, last_active_at = now()
-		 where id = cast(? as uuid)`,
-		truncateRunes("正在处理“"+tc.TaskTitle+"”", 280), chat.Bot.ID,
-	)
-	if status == "answered" && answer != nil {
-		_, _ = db.Exec(ctx,
-			`insert into activity (workspace_id, bot_id, task_id, type, summary)
-			 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), 'inbox_answered', ?)`,
-			chat.Bot.WorkspaceID, chat.Bot.ID, tc.TaskID,
-			truncateRunes("已收到你对“"+question+"”的答复", 500),
-		)
-		return map[string]any{"answered": true, "answer": *answer}, nil
-	}
-	note := "用户跳过了这个问题。请自行判断，或者停止并向用户说明原因。"
-	if status == "expired" {
-		note = "72 小时内没有收到答复。请自行判断，或者停止并向用户说明原因。"
-	}
-	return map[string]any{"answered": false, "note": note}, nil
+	return nil, &agentSuspendedError{ItemID: itemID, Kind: "question", AlreadyDecided: alreadyDecided}
 }
 
 func canDelegate(bot AgentBot) bool {

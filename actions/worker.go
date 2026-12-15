@@ -4,74 +4,89 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 
+	"go.laravel.com/cache"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
+	laravelqueue "go.laravel.com/queue"
 
+	"app/models"
 	"app/services"
 	"app/support/deepseek"
-	"app/support/queue"
 )
 
 const (
 	maxAgentSteps        = 15
 	maxParallelPerOffice = 3
 	queueCheckSeconds    = 15
-	maxQueueChecks       = 240
+	agentDeskLockTTL     = time.Hour
 )
 
-type botTaskRow struct {
-	ID             string  `db:"id"`
-	WorkspaceID    string  `db:"workspace_id"`
-	Title          string  `db:"title"`
-	Body           string  `db:"body"`
-	Status         string  `db:"status"`
-	Depth          int     `db:"depth"`
-	AssigneeBotID  *string `db:"assignee_bot_id"`
-	CreatedByBotID *string `db:"created_by_bot_id"`
-	ParentTaskID   *string `db:"parent_task_id"`
-	Source         string  `db:"source"`
-}
+type botTaskRow = models.Task
 
-func ProcessBotJob(ctx context.Context, job queue.Job) (any, error) {
-	taskID, _ := job.Data.V["taskId"].(string)
+func ProcessBotTask(ctx context.Context, taskID, resumeItemID string) (any, error) {
+	jobID := string(laravelqueue.AttemptOf(ctx).ID())
 	if taskID == "" {
 		return map[string]any{"skipped": "missing taskId"}, nil
 	}
-	tasks, err := db.Select[botTaskRow](ctx,
-		`select id::text, workspace_id::text, title, body, status::text, depth,
-		        assignee_bot_id::text, created_by_bot_id::text, parent_task_id::text, source::text
-		 from tasks where id = cast(? as uuid)`,
-		taskID,
-	)
+	task, err := model.Find[models.Task](ctx, taskID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return map[string]any{"skipped": "task not found"}, nil
+		}
 		return nil, err
 	}
-	if len(tasks) == 0 {
-		return map[string]any{"skipped": "task not found"}, nil
-	}
-	task := tasks[0]
-	if task.Status != "backlog" && task.Status != "doing" && task.Status != "failed" {
+	if resumeItemID == "" {
+		if task.Status != "backlog" && task.Status != "doing" && task.Status != "failed" {
+			return map[string]any{"skipped": "task is " + task.Status}, nil
+		}
+	} else if task.Status != "waiting_on_me" && task.Status != "doing" {
 		return map[string]any{"skipped": "task is " + task.Status}, nil
 	}
 
-	runID, alive, err := releaseStaleRuns(ctx, task.ID, job.ID)
+	runID, alive, err := releaseStaleRuns(ctx, task.ID, jobID)
 	if err != nil {
 		return nil, err
 	}
-	if alive != "" && alive != job.ID {
+	if alive != "" && alive != jobID {
 		return map[string]any{"skipped": "另一个运行正在处理这个任务"}, nil
 	}
+	if resumeItemID != "" && runID == "" {
+		item, loadErr := loadResumeInboxItem(ctx, resumeItemID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if item.RunID != nil {
+			runID = *item.RunID
+		}
+	}
 	if task.AssigneeBotID == nil {
-		return finishTaskFailure(ctx, task, "", "", "这个任务还没有分配 Bot。", "error"), nil
+		return finishTaskFailure(ctx, task, "", runID, "这个任务还没有分配 Bot。", "error"), nil
 	}
 
-	if err := waitForFreeDesk(ctx, task.WorkspaceID, *task.AssigneeBotID, job.ID); err != nil {
+	deskLock := cache.Lock("agent-desk:"+*task.AssigneeBotID, agentDeskLockTTL)
+	acquired, err := deskLock.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		_, _ = model.Query[models.Bot]().
+			WhereEq("id", *task.AssigneeBotID).
+			WhereEq("status", "resting").
+			Update(ctx, db.Values{"status_detail": "排队中：正在处理其他任务"})
+		BroadcastWorkspaceChange(ctx, task.WorkspaceID, "bots", "updated", task.AssigneeBotID, &task.ID)
+		return map[string]any{"status": "queued"}, laravelqueue.Release(queueCheckSeconds * time.Second)
+	}
+	defer func() {
+		_, _ = deskLock.Release(context.WithoutCancel(ctx))
+	}()
+
+	if err := waitForFreeDesk(ctx, task.WorkspaceID, *task.AssigneeBotID); err != nil {
 		return nil, err
 	}
 	chat, err := LoadAgentContext(ctx, *task.AssigneeBotID, "")
@@ -79,29 +94,28 @@ func ProcessBotJob(ctx context.Context, job queue.Job) (any, error) {
 		return nil, err
 	}
 	if chat == nil || chat.Bot.WorkspaceID != task.WorkspaceID {
-		return finishTaskFailure(ctx, task, "", "", "负责这个任务的 Bot 已不存在。", "error"), nil
+		return finishTaskFailure(ctx, task, "", runID, "负责这个任务的 Bot 已不存在。", "error"), nil
 	}
 
-	capCents, err := dailySpendCap(ctx, task.WorkspaceID)
+	usage, err := DailyUsageForWorkspace(ctx, task.WorkspaceID, date.Now(ctx))
 	if err != nil {
 		return nil, err
 	}
-	spentCents, err := spentToday(ctx, task.WorkspaceID)
-	if err != nil {
-		return nil, err
-	}
-	if spentCents >= float64(capCents) {
+	capCents := usage.SpendCapCents
+	spentCents := usage.SpentCents
+	if resumeItemID == "" && spentCents >= float64(capCents) {
 		reason := fmt.Sprintf("今日费用上限（$%.2f）已达到，请在设置中提高上限或明天再试。", float64(capCents)/100)
-		return finishTaskFailure(ctx, task, chat.Bot.ID, "", reason, "resting"), nil
+		return finishTaskFailure(ctx, task, chat.Bot.ID, runID, reason, "resting"), nil
 	}
 
 	if runID == "" {
-		runID, err = db.SelectOne[string](ctx,
-			`insert into runs (workspace_id, task_id, bot_id, job_id, status, started_at)
-			 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), ?, 'running', now())
-			 returning id::text`,
-			task.WorkspaceID, task.ID, chat.Bot.ID, job.ID,
-		)
+		startedAt := date.Now(ctx)
+		run := models.Run{
+			WorkspaceID: task.WorkspaceID, TaskID: &task.ID, BotID: &chat.Bot.ID,
+			JobID: &jobID, Status: "running", StartedAt: &startedAt,
+		}
+		err = model.Create(ctx, &run)
+		runID = run.ID
 		if err != nil {
 			if strings.Contains(err.Error(), "runs_one_active_per_task") {
 				return map[string]any{"skipped": "already running"}, nil
@@ -110,28 +124,22 @@ func ProcessBotJob(ctx context.Context, job queue.Job) (any, error) {
 		}
 	}
 
-	_, _ = db.Exec(ctx, `update tasks set status = 'doing' where id = cast(? as uuid)`, task.ID)
-	_, _ = db.Exec(ctx,
-		`update bots set status = 'working', status_detail = ?, last_active_at = now()
-		 where id = cast(? as uuid)`,
-		truncateRunes("正在处理“"+task.Title+"”", 280), chat.Bot.ID,
-	)
-	_ = logTaskActivity(ctx, task.WorkspaceID, chat.Bot.ID, task.ID, "run_started", "开始处理“"+task.Title+"”")
-
-	createdBy := ""
-	if task.CreatedByBotID != nil {
-		names, _ := db.Select[string](ctx,
-			`select name from bots where id = cast(? as uuid)`,
-			*task.CreatedByBotID,
-		)
-		if len(names) > 0 {
-			createdBy = names[0]
-		}
-	} else if task.Source == "routine" {
-		createdBy = "你的例行任务（按计划自动运行）"
+	if _, err := model.Query[models.Run]().WhereEq("id", runID).Update(ctx, db.Values{
+		"status": "running", "job_id": jobID, "error": nil, "ended_at": nil,
+	}); err != nil {
+		return nil, err
 	}
+	if _, err := model.Query[models.Task]().WhereEq("id", task.ID).Update(ctx, db.Values{"status": "doing"}); err != nil {
+		return nil, err
+	}
+	if _, err := model.Query[models.Bot]().WhereEq("id", chat.Bot.ID).Update(ctx, db.Values{
+		"status": "working", "status_detail": truncateRunes("正在处理“"+task.Title+"”", 280), "last_active_at": date.Now(ctx),
+	}); err != nil {
+		return nil, err
+	}
+	BroadcastWorkspaceChange(ctx, task.WorkspaceID, "tasks", "updated", &chat.Bot.ID, &task.ID)
 
-	toolbox, err := buildAgentToolbox(ctx, chat, ToolContext{
+	toolCtx := ToolContext{
 		Mode:         "run",
 		UserID:       chat.OwnerID,
 		Source:       task.Source,
@@ -141,34 +149,77 @@ func ProcessBotJob(ctx context.Context, job queue.Job) (any, error) {
 		TaskID:       task.ID,
 		RunID:        runID,
 		TaskTitle:    task.Title,
-	})
+	}
+	toolbox, err := buildAgentToolbox(ctx, chat, toolCtx)
 	if err != nil {
 		return nil, err
 	}
 
-	client := services.From(ctx).DeepSeek
-	modelMessages := []deepseek.Message{
-		{Role: "system", Content: BuildRunInstructions(chat, date.Now(ctx), task.Title, task.Body, task.Depth, createdBy)},
-		{Role: "user", Content: "开始处理：" + task.Title},
+	var state agentRunState
+	if resumeItemID != "" {
+		loaded, err := loadAgentRunState(ctx, runID)
+		if err != nil {
+			return nil, err
+		}
+		state = *loaded
+		item, err := loadResumeInboxItem(ctx, resumeItemID)
+		if err != nil {
+			return nil, err
+		}
+		if item.Status == "pending" {
+			return nil, errors.New("后台任务仍在等待用户处理")
+		}
+		if state.PendingItemID != "" && state.PendingItemID != item.ID {
+			return nil, errors.New("后台任务的续跑事项不匹配")
+		}
+		suspended, err := resumePendingAgentCall(ctx, toolbox, &state, chat, task, item)
+		if err != nil {
+			return nil, err
+		}
+		if suspended != nil {
+			output, _, err := persistAgentSuspension(ctx, runID, &state, suspended)
+			if err == nil {
+				BroadcastWorkspaceChange(ctx, task.WorkspaceID, "inbox_items", "created", &chat.Bot.ID, &task.ID)
+			}
+			return output, err
+		}
+		_ = logTaskActivity(ctx, task.WorkspaceID, chat.Bot.ID, task.ID, "run_resumed", "继续处理“"+task.Title+"”")
+	} else {
+		createdBy := ""
+		if task.CreatedByBotID != nil {
+			if creator, lookupErr := model.Find[models.Bot](ctx, *task.CreatedByBotID); lookupErr == nil {
+				createdBy = creator.Name
+			}
+		} else if task.Source == "routine" {
+			createdBy = "你的例行任务（按计划自动运行）"
+		}
+		state = agentRunState{
+			Messages: []deepseek.Message{
+				{Role: "system", Content: BuildRunInstructions(chat, date.Now(ctx), task.Title, task.Body, task.Depth, createdBy)},
+				{Role: "user", Content: "开始处理：" + task.Title},
+			},
+		}
+		_ = logTaskActivity(ctx, task.WorkspaceID, chat.Bot.ID, task.ID, "run_started", "开始处理“"+task.Title+"”")
 	}
-	finalText := ""
-	steps := 0
-	inputTokens := 0
-	outputTokens := 0
-	runCents := 0.0
-	accessGrants := 0
-	type handoffTarget struct {
-		ID   string
-		Name string
-	}
-	var handoff *handoffTarget
-	abortedForSpend := false
 
-	for round := 0; round < 3; round++ {
-		grantsBefore := accessGrants
-		for steps < maxAgentSteps {
+	client := services.From(ctx).DeepSeek
+	for state.Round < 3 {
+		grantsBefore := state.AccessGrants
+		for state.Steps < maxAgentSteps {
+			usage, err := DailyUsageForWorkspace(ctx, task.WorkspaceID, date.Now(ctx))
+			if err != nil {
+				return nil, err
+			}
+			capCents = usage.SpendCapCents
+			spentCents = usage.SpentCents
+			if spentCents >= float64(capCents) {
+				state.AbortedForSpend = true
+				_ = logTaskActivity(ctx, task.WorkspaceID, chat.Bot.ID, task.ID, "spend_cap", "已停止：今日费用上限已达到")
+				break
+			}
+
 			result, streamErr := client.StreamStep(
-				ctx, chat.Bot.Model, modelMessages, toolbox.deepSeekTools(), nil, nil,
+				ctx, chat.Bot.Model, state.Messages, toolbox.deepSeekTools(), nil, nil,
 			)
 			if streamErr != nil {
 				if ctx.Err() != nil {
@@ -182,17 +233,22 @@ func ProcessBotJob(ctx context.Context, job queue.Job) (any, error) {
 				return output, nil
 			}
 
-			steps++
-			inputTokens += result.Usage.PromptTokens
-			outputTokens += result.Usage.CompletionTokens
+			state.Steps++
+			state.InputTokens += result.Usage.PromptTokens
+			state.OutputTokens += result.Usage.CompletionTokens
 			stepCents := estimateStepCostCents(chat.Bot.Model, result.Usage)
-			runCents = round4(runCents + stepCents)
-			spentCents += stepCents
-			_, _ = db.Exec(ctx,
-				`update runs set steps = ?, input_tokens = ?, output_tokens = ?, cost_cents = ?
-				 where id = cast(? as uuid)`,
-				steps, inputTokens, outputTokens, runCents, runID,
-			)
+			state.RunCents = round4(state.RunCents + stepCents)
+			spentCents = round4(spentCents + stepCents)
+			if err := recordAIUsage(ctx, task.WorkspaceID, usageKindRun, runID,
+				fmt.Sprintf("run:%s:%d", runID, state.Steps), chat.Bot.Model, result.Usage, stepCents); err != nil {
+				return nil, err
+			}
+			if _, err := model.Query[models.Run]().WhereEq("id", runID).Update(ctx, db.Values{
+				"steps": state.Steps, "input_tokens": state.InputTokens, "output_tokens": state.OutputTokens,
+				"cost_cents": state.RunCents, "status": "running", "job_id": jobID,
+			}); err != nil {
+				return nil, err
+			}
 
 			assistantMessage := deepseek.Message{Role: "assistant"}
 			if result.Content != "" {
@@ -201,105 +257,77 @@ func ProcessBotJob(ctx context.Context, job queue.Job) (any, error) {
 			if len(result.ToolCalls) > 0 {
 				assistantMessage.ToolCalls = result.ToolCalls
 			}
-			modelMessages = append(modelMessages, assistantMessage)
-			finalText = result.Content
+			state.Messages = append(state.Messages, assistantMessage)
+			state.FinalText = result.Content
 			if len(result.ToolCalls) == 0 {
 				break
 			}
 
-			for _, call := range result.ToolCalls {
-				args, parseErr := parseToolArguments(call.Function.Arguments)
-				var output any
-				var executeErr error
-				if parseErr != nil {
-					output = map[string]any{"ok": false, "error": "工具参数不是有效的 JSON。"}
-				} else {
-					output, executeErr = toolbox.execute(ctx, call.Function.Name, args)
+			suspended, err := runAgentToolCalls(ctx, toolbox, &state, chat, task, result.ToolCalls)
+			if err != nil {
+				if ctx.Err() != nil {
+					return map[string]any{"status": "stopped"}, ctx.Err()
 				}
-				if executeErr != nil {
-					if ctx.Err() != nil {
-						return map[string]any{"status": "stopped"}, ctx.Err()
-					}
-					output = map[string]any{"ok": false, "error": friendlyToolError(executeErr)}
+				return nil, err
+			}
+			if suspended != nil {
+				output, _, err := persistAgentSuspension(ctx, runID, &state, suspended)
+				if err == nil {
+					BroadcastWorkspaceChange(ctx, task.WorkspaceID, "inbox_items", "created", &chat.Bot.ID, &task.ID)
 				}
-
-				if resultMap, ok := output.(map[string]any); ok {
-					if granted, _ := resultMap["granted"].(bool); granted {
-						accessGrants++
-					}
-					if targetID, _ := resultMap["handoffBotId"].(string); targetID != "" {
-						targetName, _ := resultMap["handedOff"].(string)
-						handoff = &handoffTarget{ID: targetID, Name: targetName}
-					}
-				}
-				modelMessages = append(modelMessages, deepseek.Message{
-					Role:       "tool",
-					Name:       call.Function.Name,
-					ToolCallID: call.ID,
-					Content:    toolOutputJSON(output),
-				})
-				if summary := describeToolResult(call.Function.Name, args, output); summary != "" {
-					_ = logTaskActivity(ctx, task.WorkspaceID, chat.Bot.ID, task.ID, "tool", summary)
-				}
+				return output, err
 			}
 
 			if spentCents >= float64(capCents) {
-				abortedForSpend = true
+				state.AbortedForSpend = true
 				_ = logTaskActivity(ctx, task.WorkspaceID, chat.Bot.ID, task.ID, "spend_cap", "已停止：今日费用上限已达到")
 				break
 			}
-			if handoff != nil || accessGrants > grantsBefore || steps >= maxAgentSteps {
+			if state.Handoff != nil || state.AccessGrants > grantsBefore || state.Steps >= maxAgentSteps {
 				break
 			}
 		}
 
-		if handoff != nil || abortedForSpend || accessGrants == grantsBefore || round >= 2 || steps >= maxAgentSteps {
+		if state.Handoff != nil || state.AbortedForSpend || state.AccessGrants == grantsBefore || state.Round >= 2 || state.Steps >= maxAgentSteps {
 			break
 		}
-		refreshed, err := buildAgentToolbox(ctx, chat, ToolContext{
-			Mode: "run", UserID: chat.OwnerID, Source: task.Source,
-			ParentTaskID: task.ID, ParentDepth: task.Depth, ParentSource: task.Source,
-			TaskID: task.ID, RunID: runID, TaskTitle: task.Title,
-		})
+		state.Round++
+		refreshed, err := buildAgentToolbox(ctx, chat, toolCtx)
 		if err == nil {
 			toolbox = refreshed
 		}
-		modelMessages = append(modelMessages, deepseek.Message{
+		state.Messages = append(state.Messages, deepseek.Message{
 			Role: "user", Content: "权限已授予，应用工具已刷新，请继续处理任务。",
 		})
 	}
 
-	if handoff != nil {
-		return handoffTask(ctx, task, chat.Bot.ID, runID, job.ID, *handoff)
+	if state.Handoff != nil {
+		return handoffTask(ctx, task, chat.Bot.ID, runID, jobID, *state.Handoff)
 	}
-	if abortedForSpend {
+	if state.AbortedForSpend {
 		output := finishTaskFailureWithRun(ctx, task, chat.Bot.ID, runID, "已停止：今日费用上限已达到。", "resting")
 		return output, nil
 	}
 
-	report := strings.TrimSpace(finalText)
+	report := strings.TrimSpace(state.FinalText)
 	if report == "" {
 		report = "已完成。"
 	}
 	finished := map[string]any{"summary": report}
 	err = db.Transaction(ctx, func(txCtx context.Context) error {
-		if _, err := db.Exec(txCtx,
-			`update runs set status = 'completed', ended_at = now() where id = cast(? as uuid)`,
-			runID,
-		); err != nil {
+		if _, err := model.Query[models.Run]().WhereEq("id", runID).Update(txCtx, db.Values{
+			"status": "completed", "ended_at": date.Now(txCtx), "agent_state": nil,
+		}); err != nil {
 			return err
 		}
-		if _, err := db.Exec(txCtx,
-			`update tasks set status = 'done', result = cast(? as jsonb) where id = cast(? as uuid)`,
-			db.NewJSON(finished), task.ID,
-		); err != nil {
+		if _, err := model.Query[models.Task]().WhereEq("id", task.ID).Update(txCtx, db.Values{
+			"status": "done", "result": db.NewJSON(finished),
+		}); err != nil {
 			return err
 		}
-		if _, err := db.Exec(txCtx,
-			`update bots set status = 'resting', status_detail = '休息中', last_active_at = now()
-			 where id = cast(? as uuid)`,
-			chat.Bot.ID,
-		); err != nil {
+		if _, err := model.Query[models.Bot]().WhereEq("id", chat.Bot.ID).Update(txCtx, db.Values{
+			"status": "resting", "status_detail": "休息中", "last_active_at": date.Now(txCtx),
+		}); err != nil {
 			return err
 		}
 		if err := logTaskActivity(txCtx, task.WorkspaceID, chat.Bot.ID, task.ID, "run_finished", "完成“"+task.Title+"”"); err != nil {
@@ -315,22 +343,15 @@ func ProcessBotJob(ctx context.Context, job queue.Job) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if task.Source == "telegram" || task.Source == "slack" {
-		NotifyWorkspaceAsync(ctx, task.WorkspaceID,
-			fmt.Sprintf("**已完成：%s**\n\n%s", task.Title, report), task.Source)
-	}
-	return map[string]any{"status": "done", "steps": steps, "costCents": runCents}, nil
+	NotifyTaskCompletedAsync(ctx, task.WorkspaceID, task.ID, chat.Bot.Name, task.Title, report)
+	return map[string]any{"status": "done", "steps": state.Steps, "costCents": state.RunCents}, nil
 }
 
 func releaseStaleRuns(ctx context.Context, taskID, currentJobID string) (string, string, error) {
-	rows, err := db.Select[struct {
-		ID    string  `db:"id"`
-		JobID *string `db:"job_id"`
-	}](ctx,
-		`select id::text, job_id from runs
-		 where task_id = cast(? as uuid) and status in ('queued', 'running', 'waiting')`,
-		taskID,
-	)
+	rows, err := model.Query[models.Run]().
+		WhereEq("task_id", taskID).
+		WhereIn("status", []string{"queued", "running", "waiting"}).
+		Get(ctx)
 	if err != nil {
 		return "", "", err
 	}
@@ -342,72 +363,42 @@ func releaseStaleRuns(ctx context.Context, taskID, currentJobID string) (string,
 			alive = currentJobID
 			continue
 		}
-		_, _ = db.Exec(ctx,
-			`update runs set status = 'failed', ended_at = now(),
-			 error = 'Worker 意外停止，任务可以重试。'
-			 where id = cast(? as uuid)`,
-			row.ID,
-		)
+		if row.JobID != nil {
+			active, lookupErr := db.Table("jobs").
+				WhereRaw("payload::jsonb->>'id' = ?", *row.JobID).
+				WhereNotNull("reserved_at").
+				WhereRaw("reserved_at > now() - interval '60 seconds'").
+				Count(ctx)
+			if lookupErr == nil && active > 0 {
+				alive = *row.JobID
+				continue
+			}
+		}
+		_, _ = model.Query[models.Run]().WhereEq("id", row.ID).Update(ctx, db.Values{
+			"status": "failed", "ended_at": date.Now(ctx), "error": "Worker 意外停止，任务可以重试。",
+		})
 	}
 	return runID, alive, nil
 }
 
-func waitForFreeDesk(ctx context.Context, workspaceID, botID, currentJobID string) error {
-	for check := 0; check < maxQueueChecks; check++ {
-		count, err := db.SelectOne[int](ctx,
-			`select count(*)::int from runs
-			 where workspace_id = cast(? as uuid)
-			   and status = 'running'
-			   and (job_id is null or job_id <> ?)
-			   and started_at >= now() - interval '65 minutes'`,
-			workspaceID, currentJobID,
-		)
-		if err != nil {
-			return err
-		}
-		if count < maxParallelPerOffice {
-			return nil
-		}
-		if check == 0 {
-			_, _ = db.Exec(ctx,
-				`update bots set status_detail = ?
-				 where id = cast(? as uuid) and status = 'resting'`,
-				fmt.Sprintf("排队中：已有 %d 个 Bot 在工作", maxParallelPerOffice), botID,
-			)
-		}
-		timer := time.NewTimer(queueCheckSeconds * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return nil
-}
-
-func dailySpendCap(ctx context.Context, workspaceID string) (int, error) {
-	values, err := db.Select[int](ctx,
-		`select daily_spend_cap_cents from workspaces where id = cast(? as uuid)`,
-		workspaceID,
-	)
+func waitForFreeDesk(ctx context.Context, workspaceID, botID string) error {
+	count, err := model.Query[models.Run]().
+		WhereEq("workspace_id", workspaceID).
+		WhereEq("status", "running").
+		WhereGe("started_at", date.Now(ctx).Add(-65*time.Minute)).
+		Count(ctx)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	if len(values) == 0 {
-		return 500, nil
+	if count < maxParallelPerOffice {
+		return nil
 	}
-	return values[0], nil
-}
-
-func spentToday(ctx context.Context, workspaceID string) (float64, error) {
-	now := date.Now(ctx).UTC()
-	since := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	return db.SelectOne[float64](ctx,
-		`select coalesce(sum(cost_cents), 0)::float8 from runs
-		 where workspace_id = cast(? as uuid) and created_at >= ?`,
-		workspaceID, since,
-	)
+	_, _ = model.Query[models.Bot]().
+		WhereEq("id", botID).
+		WhereEq("status", "resting").
+		Update(ctx, db.Values{"status_detail": fmt.Sprintf("排队中：已有 %d 个 Bot 在工作", maxParallelPerOffice)})
+	BroadcastWorkspaceChange(ctx, workspaceID, "bots", "updated", &botID, nil)
+	return laravelqueue.Release(queueCheckSeconds * time.Second)
 }
 
 func finishTaskFailure(ctx context.Context, task botTaskRow, botID, runID, reason, botStatus string) map[string]any {
@@ -418,32 +409,31 @@ func finishTaskFailureWithRun(ctx context.Context, task botTaskRow, botID, runID
 	reason = truncateRunes(reason, 400)
 	failed := map[string]any{"error": reason}
 	if runID != "" {
-		_, _ = db.Exec(ctx,
-			`update runs set status = 'failed', ended_at = now(), error = ? where id = cast(? as uuid)`,
-			truncateRunes(reason, 2000), runID,
-		)
+		_, _ = model.Query[models.Run]().WhereEq("id", runID).Update(ctx, db.Values{
+			"status": "failed", "ended_at": date.Now(ctx), "error": truncateRunes(reason, 2000), "agent_state": nil,
+		})
 	}
-	_, _ = db.Exec(ctx,
-		`update tasks set status = 'failed', result = cast(? as jsonb) where id = cast(? as uuid)`,
-		db.NewJSON(failed), task.ID,
-	)
+	_, _ = model.Query[models.Task]().WhereEq("id", task.ID).Update(ctx, db.Values{
+		"status": "failed", "result": db.NewJSON(failed),
+	})
 	if botID != "" {
 		detail := "休息中"
 		if botStatus == "error" {
 			detail = truncateRunes("卡在“"+task.Title+"”", 280)
 		}
-		_, _ = db.Exec(ctx,
-			`update bots set status = cast(? as bot_status), status_detail = ?, last_active_at = now()
-			 where id = cast(? as uuid)`,
-			botStatus, detail, botID,
-		)
+		_, _ = model.Query[models.Bot]().WhereEq("id", botID).Update(ctx, db.Values{
+			"status": botStatus, "status_detail": detail, "last_active_at": date.Now(ctx),
+		})
+		BroadcastWorkspaceChange(ctx, task.WorkspaceID, "tasks", "failed", &botID, &task.ID)
+	} else {
+		BroadcastWorkspaceChange(ctx, task.WorkspaceID, "tasks", "failed", nil, &task.ID)
 	}
 	_ = logTaskActivity(ctx, task.WorkspaceID, botID, task.ID, "run_failed",
 		truncateRunes(fmt.Sprintf("未能完成“%s”：%s", task.Title, reason), 480))
 	if botID != "" {
 		id := runID
 		if id == "" {
-			id = randomHex(6)
+			id = randomHex(ctx, 6)
 		}
 		_ = postTaskReport(ctx, task.WorkspaceID, botID, task.ID, id,
 			fmt.Sprintf("**未能完成：%s**\n\n%s\n\n可以在任务看板中重试。", task.Title, reason))
@@ -453,38 +443,31 @@ func finishTaskFailureWithRun(ctx context.Context, task botTaskRow, botID, runID
 	return map[string]any{"status": "failed", "error": reason}
 }
 
-func handoffTask(ctx context.Context, task botTaskRow, botID, runID, jobID string, target struct {
-	ID   string
-	Name string
-}) (any, error) {
-	exists, err := db.Select[int](ctx,
-		`select 1 from bots where id = cast(? as uuid) and workspace_id = cast(? as uuid)`,
-		target.ID, task.WorkspaceID,
-	)
+func handoffTask(ctx context.Context, task botTaskRow, botID, runID, jobID string, target agentHandoff) (any, error) {
+	targetBot, err := model.Find[models.Bot](ctx, target.ID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return finishTaskFailureWithRun(ctx, task, botID, runID, target.Name+" 已不存在，无法移交任务。", "error"), nil
+		}
 		return nil, err
 	}
-	if len(exists) == 0 {
+	if targetBot.WorkspaceID != task.WorkspaceID {
 		return finishTaskFailureWithRun(ctx, task, botID, runID, target.Name+" 已不存在，无法移交任务。", "error"), nil
 	}
 	err = db.Transaction(ctx, func(txCtx context.Context) error {
-		if _, err := db.Exec(txCtx,
-			`update runs set status = 'completed', ended_at = now() where id = cast(? as uuid)`,
-			runID,
-		); err != nil {
+		if _, err := model.Query[models.Run]().WhereEq("id", runID).Update(txCtx, db.Values{
+			"status": "completed", "ended_at": date.Now(txCtx), "agent_state": nil,
+		}); err != nil {
 			return err
 		}
-		if _, err := db.Exec(txCtx,
-			`update tasks set status = 'backlog', assignee_bot_id = cast(? as uuid) where id = cast(? as uuid)`,
-			target.ID, task.ID,
-		); err != nil {
+		if _, err := model.Query[models.Task]().WhereEq("id", task.ID).Update(txCtx, db.Values{
+			"status": "backlog", "assignee_bot_id": target.ID,
+		}); err != nil {
 			return err
 		}
-		if _, err := db.Exec(txCtx,
-			`update bots set status = 'resting', status_detail = '休息中', last_active_at = now()
-			 where id = cast(? as uuid)`,
-			botID,
-		); err != nil {
+		if _, err := model.Query[models.Bot]().WhereEq("id", botID).Update(txCtx, db.Values{
+			"status": "resting", "status_detail": "休息中", "last_active_at": date.Now(txCtx),
+		}); err != nil {
 			return err
 		}
 		return logTaskActivity(txCtx, task.WorkspaceID, botID, task.ID, "handoff",
@@ -493,36 +476,46 @@ func handoffTask(ctx context.Context, task botTaskRow, botID, runID, jobID strin
 	if err != nil {
 		return nil, err
 	}
+	BroadcastWorkspaceChange(ctx, task.WorkspaceID, "tasks", "handed_off", &target.ID, &task.ID)
 	if _, err := EnqueueBotRun(ctx, TaskRef{
 		ID: task.ID, WorkspaceID: task.WorkspaceID, AssigneeBotID: target.ID,
-	}, "to-"+target.ID+"-"+runID); err != nil {
+	}); err != nil {
 		return nil, err
 	}
 	return map[string]any{"status": "handed_off", "to": target.Name}, nil
 }
 
 func logTaskActivity(ctx context.Context, workspaceID, botID, taskID, activityType, summary string) error {
-	var botArg any
+	var botArg *string
 	if botID != "" {
-		botArg = botID
+		botArg = &botID
 	}
-	_, err := db.Exec(ctx,
-		`insert into activity (workspace_id, bot_id, task_id, type, summary)
-		 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), ?, ?)`,
-		workspaceID, botArg, taskID, activityType, truncateRunes(summary, 500),
-	)
+	var taskArg *string
+	if taskID != "" {
+		taskArg = &taskID
+	}
+	err := model.Create(ctx, &models.Activity{
+		WorkspaceID: workspaceID, BotID: botArg, TaskID: taskArg,
+		Type: activityType, Summary: truncateRunes(summary, 500),
+	})
+	if err == nil {
+		BroadcastWorkspaceChange(ctx, workspaceID, "activity", "created", botArg, taskArg)
+	}
 	return err
 }
 
 func postTaskReport(ctx context.Context, workspaceID, botID, taskID, runID, text string) error {
 	messageID := replyMessageID(taskID, runID)
 	parts := []map[string]any{{"type": "text", "text": text}}
-	_, err := db.Exec(ctx,
-		`insert into messages (workspace_id, bot_id, role, parts, channel, ui_id)
-		 values (cast(? as uuid), cast(? as uuid), 'assistant', cast(? as jsonb), 'web', ?)
-		 on conflict (bot_id, ui_id) where ui_id is not null do nothing`,
-		workspaceID, botID, db.NewJSON(parts), messageID,
-	)
+	inserted, err := db.Table("messages").InsertOrIgnore(ctx, db.Values{
+		"workspace_id": workspaceID, "bot_id": botID, "role": "assistant",
+		"parts": db.NewJSON(parts), "channel": "web", "ui_id": messageID,
+	})
+	if err == nil && inserted > 0 {
+		id := botID
+		taskIDValue := taskID
+		BroadcastWorkspaceChange(ctx, workspaceID, "messages", "created", &id, &taskIDValue)
+	}
 	return err
 }
 
@@ -536,16 +529,11 @@ func relayTaskReport(ctx context.Context, task botTaskRow, workerID, runID, text
 		if current.ParentTaskID == nil {
 			break
 		}
-		parents, err := db.Select[botTaskRow](ctx,
-			`select id::text, workspace_id::text, title, body, status::text, depth,
-			        assignee_bot_id::text, created_by_bot_id::text, parent_task_id::text, source::text
-			 from tasks where id = cast(? as uuid)`,
-			*current.ParentTaskID,
-		)
-		if err != nil || len(parents) == 0 {
+		parent, err := model.Find[models.Task](ctx, *current.ParentTaskID)
+		if err != nil {
 			break
 		}
-		current = parents[0]
+		current = parent
 	}
 	for botID := range requesters {
 		relayID := truncateRunes(botID, 4) + truncateFromEnd(runID, 8)
@@ -566,20 +554,6 @@ func truncateFromEnd(value string, size int) string {
 		return value
 	}
 	return string(runes[len(runes)-size:])
-}
-
-func estimateStepCostCents(model string, usage deepseek.Usage) float64 {
-	inputPrice := 0.28
-	outputPrice := 0.42
-	if model == "deepseek-reasoner" {
-		inputPrice = 0.55
-		outputPrice = 2.19
-	}
-	return ((float64(usage.PromptTokens)*inputPrice + float64(usage.CompletionTokens)*outputPrice) / 1_000_000) * 100
-}
-
-func round4(value float64) float64 {
-	return math.Round(value*10000) / 10000
 }
 
 func isRetryableAIError(err error) bool {
@@ -625,70 +599,66 @@ func describeToolResult(name string, args, output any) string {
 			return "代码运行完成，没有文件变更"
 		}
 		return fmt.Sprintf("代码运行失败：%v", result["error"])
+	case "run_sandbox_task":
+		if ok, _ := result["ok"].(bool); ok {
+			if count, _ := result["fileCount"].(int); count > 0 {
+				return fmt.Sprintf("沙箱执行完成，生成或修改了 %d 个文件", count)
+			}
+			return "沙箱执行完成"
+		}
+		return fmt.Sprintf("沙箱执行失败：%v", result["error"])
 	default:
 		return "使用了 " + name
 	}
 }
 
 func DispatchDueRoutines(ctx context.Context, now time.Time) (int, int, error) {
-	type routineRow struct {
-		ID          string    `db:"id"`
-		WorkspaceID string    `db:"workspace_id"`
-		BotID       string    `db:"bot_id"`
-		Name        string    `db:"name"`
-		Prompt      string    `db:"prompt"`
-		Cron        string    `db:"cron"`
-		TimeZone    string    `db:"timezone"`
-		NextRunAt   time.Time `db:"next_run_at"`
-	}
-	due, err := db.Select[routineRow](ctx,
-		`select id::text, workspace_id::text, bot_id::text, name, prompt, cron, timezone, next_run_at
-		 from routines
-		 where enabled = true and next_run_at <= ?
-		 order by next_run_at asc limit 100`,
-		now,
-	)
+	due, err := model.Query[models.Routine]().
+		WhereEq("enabled", true).
+		WhereNotNull("next_run_at").
+		WhereLe("next_run_at", now).
+		Oldest("next_run_at").
+		Limit(100).
+		Get(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
 	started := 0
 	for _, routine := range due {
-		next, _ := NextRoutineTime(routine.Cron, routine.TimeZone, now)
+		next, _ := NextRoutineTime(routine.Cron, routine.Timezone, now)
 		var nextValue any
 		enabled := false
 		if next != nil {
 			nextValue = *next
 			enabled = true
 		}
-		claimed, err := db.Select[string](ctx,
-			`update routines
-			 set next_run_at = ?, enabled = ?
-			 where id = cast(? as uuid) and next_run_at = ?
-			 returning id::text`,
-			nextValue, enabled, routine.ID, routine.NextRunAt,
-		)
+		claimed, err := model.Query[models.Routine]().
+			WhereEq("id", routine.ID).
+			WhereEq("next_run_at", *routine.NextRunAt).
+			Update(ctx, db.Values{"next_run_at": nextValue, "enabled": enabled})
 		if err != nil {
 			return len(due), started, err
 		}
-		if len(claimed) == 0 {
+		if claimed == 0 {
 			continue
 		}
+		botID := routine.BotID
+		BroadcastWorkspaceChange(ctx, routine.WorkspaceID, "routines", "updated", &botID, nil)
 		result, err := StartRoutineRun(ctx, RoutineRef{
 			ID: routine.ID, WorkspaceID: routine.WorkspaceID, BotID: routine.BotID,
-			Name: routine.Name, Prompt: routine.Prompt, Cron: routine.Cron, TimeZone: routine.TimeZone,
-		}, now, fmt.Sprintf("routine-%s-%d", routine.ID, routine.NextRunAt.Unix()))
+			Name: routine.Name, Prompt: routine.Prompt, Cron: routine.Cron, TimeZone: routine.Timezone,
+		}, now)
 		if err != nil {
 			return len(due), started, err
 		}
 		if result.OK {
 			started++
 		} else {
-			_, _ = db.Exec(ctx,
-				`insert into activity (workspace_id, bot_id, type, summary)
-				 values (cast(? as uuid), cast(? as uuid), 'routine_skipped', ?)`,
-				routine.WorkspaceID, routine.BotID,
-				truncateRunes(fmt.Sprintf("skipped “%s” — %s", routine.Name, result.Reason), 500),
-			)
+			_ = model.Create(ctx, &models.Activity{
+				WorkspaceID: routine.WorkspaceID, BotID: &routine.BotID, Type: "routine_skipped",
+				Summary: truncateRunes(fmt.Sprintf("skipped “%s” — %s", routine.Name, result.Reason), 500),
+			})
+			BroadcastWorkspaceChange(ctx, routine.WorkspaceID, "activity", "created", &botID, nil)
 		}
 	}
 	return len(due), started, nil

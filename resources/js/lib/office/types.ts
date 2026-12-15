@@ -146,3 +146,90 @@ export interface OfficeSnapshot {
     /** The user's timezone (default for new routines). */
     timeZone?: string;
 }
+
+export interface WorkspaceSettings {
+    name: string;
+    icon: string;
+    dailySpendCapCents: number;
+    dailyEngineeringCapCents: number;
+    perRunCapCents: number;
+    dailyTaskCap: number;
+    timezone: string;
+    today: { spentCents: number; engineeringCents: number; tasks: number };
+}
+
+export type ChannelProvider = 'wecom' | 'dingtalk' | 'feishu';
+
+export interface ChannelState {
+    connected: boolean;
+    name: string | null;
+}
+
+export interface ChannelStatus {
+    stateReady: boolean;
+    channels: Record<ChannelProvider, ChannelState>;
+}
+
+export interface GitHubAppState {
+    configured: boolean;
+    appId: string;
+    slug: string;
+    clientId: string;
+    hasPrivateKey: boolean;
+    hasClientSecret: boolean;
+    hasWebhookSecret: boolean;
+}
+
+export interface GitHubStatus {
+    configured: boolean;
+    app: GitHubAppState;
+    link: {
+        account: string | null;
+        selection: 'all' | 'selected';
+        manageUrl: string;
+        status: 'active' | 'needs_reconnect';
+        repos: string[] | null;
+        repoCount: number | null;
+    } | null;
+}
+
+export interface TaskDetail {
+    id: string;
+    title: string;
+    body: string;
+    status: string;
+    source: string;
+    depth: number;
+    assigneeBotId: string | null;
+    createdByBotId: string | null;
+    parentTaskId: string | null;
+    result: { summary?: string; error?: string } | null;
+    createdAt: string;
+    updatedAt: string;
+}
+
+export type TaskThreadItem =
+    | {
+          kind: 'activity';
+          id: string;
+          at: string;
+          botId: string | null;
+          taskId: string | null;
+          type: string;
+          text: string;
+      }
+    | { kind: 'report'; id: string; at: string; botId: string; taskId: string; text: string };
+
+export type TaskThreadResult =
+    | { ok: true; task: TaskDetail; subtasks: TaskDetail[]; parent: TaskDetail | null; thread: TaskThreadItem[] }
+    | { ok: false; error: string };
+
+export interface ChatThreadProp {
+    botId: string;
+    messages: Array<{
+        id: string;
+        role: string;
+        parts: Array<Record<string, unknown>>;
+        metadata?: { createdAt?: string; divider?: boolean };
+    }>;
+}

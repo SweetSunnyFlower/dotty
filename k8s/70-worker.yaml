@@ -18,7 +18,7 @@ spec:
                 - name: worker
                   image: dotty-app:dev
                   imagePullPolicy: IfNotPresent
-                  command: ['./app', 'worker']
+                  command: ['./app', 'queue:work', '--concurrency=3', '--sleep=1']
                   envFrom:
                       - configMapRef:
                             name: dotty-config

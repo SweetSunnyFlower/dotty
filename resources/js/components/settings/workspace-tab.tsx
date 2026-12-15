@@ -1,20 +1,15 @@
 'use client';
 
-import { useMemo, useState, useTransition } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
+import { useForm, usePage } from '@inertiajs/react';
 import { Loader2, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import {
-    deleteWorkspace,
-    getWorkspaceSettings,
-    saveWorkspaceSettings,
-    type WorkspaceSettings,
-} from '@/app/(routes)/workspace/workspace-settings-actions';
 import { useOffice } from '@/components/office/office-provider';
 import { Input } from '@/components/ui/input';
 import { inputClass, labelClass } from '@/components/team/form-bits';
 import { cn } from '@/lib/utils';
 import { LoadingLabel, Skeleton } from '@/components/ui/skeleton';
+import type { WorkspaceSettings } from '@/lib/office/types';
 
 const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 
@@ -30,17 +25,9 @@ function timeZones(): string[] {
 export function WorkspaceTab() {
     const { snapshot } = useOffice();
     const workspaceId = snapshot.workspace.id;
-    const { data, isPending, error } = useQuery({
-        queryKey: ['workspace-settings', workspaceId],
-        queryFn: async () => {
-            const res = await getWorkspaceSettings(workspaceId);
-            if (!res.ok) throw new Error(res.error);
-            return res.settings;
-        },
-        staleTime: 15_000,
-    });
+    const settings = usePage<{ workspaceSettings?: WorkspaceSettings }>().props.workspaceSettings;
 
-    if (isPending) {
+    if (!settings) {
         return (
             <div className="flex flex-col gap-6 px-6 py-5" aria-busy="true">
                 <LoadingLabel>正在加载工作空间…</LoadingLabel>
@@ -64,15 +51,10 @@ export function WorkspaceTab() {
             </div>
         );
     }
-    if (error || !data)
-        return <p className="p-6 text-[13px] text-[#b5473f]">{error?.message ?? '无法加载工作空间。'}</p>;
-    return <WorkspaceForm key={workspaceId} workspaceId={workspaceId} settings={data} />;
+    return <WorkspaceForm key={workspaceId} workspaceId={workspaceId} settings={settings} />;
 }
 
 function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; settings: WorkspaceSettings }) {
-    const { refreshOffice } = useOffice();
-    const queryClient = useQueryClient();
-    const [pending, startTransition] = useTransition();
     const initial = useMemo(
         () => ({
             name: settings.name,
@@ -84,22 +66,44 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
         }),
         [settings],
     );
-    const [form, setForm] = useState(initial);
-    const [saved, setSaved] = useState(initial);
-    const dirty = (Object.keys(form) as Array<keyof typeof form>).some((k) => form[k] !== saved[k]);
+    const form = useForm({ ...initial });
+    const pending = form.processing;
+    const dirty = (Object.keys(form.data) as Array<keyof typeof form.data>).some(
+        (key) => form.data[key] !== initial[key],
+    );
+    const allErrors = form.errors as Record<string, unknown>;
+    const formError = [
+        allErrors.form,
+        form.errors.name,
+        form.errors.icon,
+        form.errors.dailySpendCap,
+        form.errors.dailyEngineeringCap,
+        form.errors.dailyTaskCap,
+        form.errors.timezone,
+    ].find(Boolean) as string | undefined;
     const zones = useMemo(() => timeZones(), []);
-    const set = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) =>
-        setForm((f) => ({ ...f, [key]: e.target.value }));
+    const set =
+        (key: 'name' | 'icon' | 'dailySpendCap' | 'dailyEngineeringCap' | 'dailyTaskCap' | 'timezone') =>
+        (e: React.ChangeEvent<HTMLInputElement>) =>
+            form.setData(key, e.target.value);
+
+    useEffect(() => {
+        form.setDefaults(initial);
+        form.setData({ ...initial });
+        // The server settings prop is the source of truth after every save.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [initial]);
 
     const save = (e: React.FormEvent) => {
         e.preventDefault();
-        startTransition(async () => {
-            const res = await saveWorkspaceSettings(workspaceId, form);
-            if (!res.ok) return void toast.error('保存失败', { description: res.error });
-            setSaved(form);
-            toast.success('工作空间已保存');
-            void queryClient.invalidateQueries({ queryKey: ['workspace-settings', workspaceId] });
-            await refreshOffice();
+        form.patch(`/workspace/${workspaceId}/settings`, {
+            preserveState: true,
+            preserveScroll: true,
+            onSuccess: () => toast.success('工作空间已保存'),
+            onError: (errors) => {
+                const first = Object.values(errors)[0];
+                if (first) toast.error('保存失败', { description: String(first) });
+            },
         });
     };
 
@@ -108,7 +112,7 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
         <div className="flex flex-col gap-6 px-6 py-5">
             <div>
                 <h3 className="text-[17px] font-extrabold">工作空间</h3>
-                <p className="text-[13px] text-ink-muted">设置名称、每日额度和时区。每日额度在 UTC 午夜重置。</p>
+                <p className="text-[13px] text-ink-muted">设置名称、每日额度和时区。每日额度按你的时区在午夜重置。</p>
             </div>
 
             <form onSubmit={save} className="flex flex-col gap-6">
@@ -116,7 +120,7 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
                     <label className="flex flex-col gap-1.5">
                         <span className={labelClass}>图标</span>
                         <Input
-                            value={form.icon}
+                            value={form.data.icon}
                             onChange={set('icon')}
                             maxLength={16}
                             aria-label="工作空间图标"
@@ -125,7 +129,7 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
                     </label>
                     <label className="flex flex-col gap-1.5">
                         <span className={labelClass}>名称</span>
-                        <Input value={form.name} onChange={set('name')} maxLength={60} className={inputClass} />
+                        <Input value={form.data.name} onChange={set('name')} maxLength={60} className={inputClass} />
                     </label>
                 </section>
 
@@ -133,31 +137,31 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
                     <h4 className="text-[14px] font-bold">每日额度</h4>
                     <Limit
                         label="费用上限"
-                        hint="Bot 后台任务和例行任务的总花费。达到上限后，Bot 会休息到第二天。"
+                        hint="聊天、Bot 后台任务和例行任务的总花费。达到上限后，新的 AI 请求会暂停到第二天。"
                         prefix="$"
-                        value={form.dailySpendCap}
+                        value={form.data.dailySpendCap}
                         onChange={set('dailySpendCap')}
                         used={today.spentCents}
-                        cap={Math.round(Number(form.dailySpendCap) * 100)}
+                        cap={Math.round(Number(form.data.dailySpendCap) * 100)}
                         usedLabel={money(today.spentCents)}
                     />
                     <Limit
                         label="工程上限"
                         hint={`沙箱代码运行费用，单独计算。每次代码运行最多使用 ${money(settings.perRunCapCents)}。`}
                         prefix="$"
-                        value={form.dailyEngineeringCap}
+                        value={form.data.dailyEngineeringCap}
                         onChange={set('dailyEngineeringCap')}
                         used={today.engineeringCents}
-                        cap={Math.round(Number(form.dailyEngineeringCap) * 100)}
+                        cap={Math.round(Number(form.data.dailyEngineeringCap) * 100)}
                         usedLabel={money(today.engineeringCents)}
                     />
                     <Limit
                         label="任务上限"
                         hint="每天可创建的任务数，包括 Bot 互相分派和例行任务产生的任务。"
-                        value={form.dailyTaskCap}
+                        value={form.data.dailyTaskCap}
                         onChange={set('dailyTaskCap')}
                         used={today.tasks}
-                        cap={Number(form.dailyTaskCap)}
+                        cap={Number(form.data.dailyTaskCap)}
                         usedLabel={`${today.tasks} 个任务`}
                         step={1}
                     />
@@ -166,7 +170,7 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
                 <label className="flex flex-col gap-1.5">
                     <span className={labelClass}>你的时区</span>
                     <Input
-                        value={form.timezone}
+                        value={form.data.timezone}
                         onChange={set('timezone')}
                         list="workspace-tz-list"
                         className={cn(inputClass, 'max-w-[320px]')}
@@ -179,7 +183,16 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
                     <span className="text-[12.5px] text-ink-muted">用于新建例行任务和 Bot 提到的具体时间。</span>
                 </label>
 
-                <div className="flex items-center gap-2">
+                {formError && (
+                    <p
+                        role="alert"
+                        className="rounded-[10px] border-2 border-[#b5473f]/60 bg-danger-bg px-3 py-2 text-[13px]"
+                    >
+                        {formError}
+                    </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
                     <button
                         type="submit"
                         disabled={!dirty || pending}
@@ -188,14 +201,14 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
                         {pending ? <Loader2 className="size-3.5 animate-spin" /> : null} 保存修改
                     </button>
                     {dirty && !pending ? (
-                        <button type="button" onClick={() => setForm(saved)} className="fn-pill px-3">
+                        <button type="button" onClick={() => form.setData({ ...initial })} className="fn-pill px-3">
                             撤销
                         </button>
                     ) : null}
                 </div>
             </form>
 
-            <DangerZone workspaceId={workspaceId} name={saved.name} />
+            <DangerZone workspaceId={workspaceId} name={settings.name} />
         </div>
     );
 }
@@ -274,17 +287,23 @@ function Limit({
 }
 
 function DangerZone({ workspaceId, name }: { workspaceId: string; name: string }) {
+    const { closeSettings } = useOffice();
     const [open, setOpen] = useState(false);
-    const [typed, setTyped] = useState('');
-    const [pending, startTransition] = useTransition();
-    const remove = () =>
-        startTransition(async () => {
-            const res = await deleteWorkspace(workspaceId, typed);
-            if (!res.ok) return void toast.error('删除失败', { description: res.error });
-            toast.success(`${name} 已删除`);
-            // /workspace picks another workspace (or the setup page).
-            window.location.assign('/workspace');
+    const form = useForm({ confirmName: '' });
+    const pending = form.processing;
+    const remove = () => {
+        form.delete(`/workspace/${workspaceId}`, {
+            preserveScroll: true,
+            onSuccess: () => {
+                toast.success(`${name} 已删除`);
+                closeSettings();
+            },
+            onError: (errors) => {
+                const first = Object.values(errors)[0];
+                if (first) toast.error('删除失败', { description: String(first) });
+            },
         });
+    };
 
     return (
         <section className="flex flex-col gap-2 rounded-[12px] border-2 border-[#dd6d62]/60 p-3">
@@ -308,17 +327,17 @@ function DangerZone({ workspaceId, name }: { workspaceId: string; name: string }
             {open ? (
                 <div className="flex flex-wrap items-center gap-2">
                     <Input
-                        value={typed}
-                        onChange={(e) => setTyped(e.target.value)}
+                        value={form.data.confirmName}
+                        onChange={(e) => form.setData('confirmName', e.target.value)}
                         placeholder={`输入“${name}”以确认`}
                         aria-label="输入工作空间名称确认"
-                        className={cn(inputClass, 'max-w-[280px] flex-1')}
+                        className={cn(inputClass, 'max-w-[280px] min-w-[200px] flex-1')}
                         autoFocus
                     />
                     <button
                         type="button"
                         onClick={remove}
-                        disabled={pending || typed.trim() !== name}
+                        disabled={pending || form.data.confirmName.trim() !== name}
                         className="fn-pill border-[#b5473f] bg-[#dd6d62] px-3 text-white disabled:opacity-50"
                     >
                         {pending ? <Loader2 className="size-3.5 animate-spin" /> : null} 永久删除
@@ -327,7 +346,8 @@ function DangerZone({ workspaceId, name }: { workspaceId: string; name: string }
                         type="button"
                         onClick={() => {
                             setOpen(false);
-                            setTyped('');
+                            form.reset();
+                            form.clearErrors();
                         }}
                         className="fn-pill px-3"
                     >
