@@ -53,7 +53,7 @@ func DailyUsageForWorkspace(ctx context.Context, workspaceID string, now time.Ti
 	usage.EngineeringCapCents = workspace.DailyEngineeringCapCents
 	usage.DailyTaskCap = workspace.DailyTaskCap
 
-	usage.SpentCents, err = db.Table("ai_usage").
+	usage.SpentCents, err = db.Table("ai_usages").
 		WhereEq("workspace_id", workspaceID).
 		WhereIn("kind", []string{"chat", "run"}).
 		WhereGe("created_at", usage.Since).
@@ -61,7 +61,7 @@ func DailyUsageForWorkspace(ctx context.Context, workspaceID string, now time.Ti
 	if err != nil {
 		return usage, err
 	}
-	usage.EngineeringCents, err = db.Table("ai_usage").
+	usage.EngineeringCents, err = db.Table("ai_usages").
 		WhereEq("workspace_id", workspaceID).
 		WhereEq("kind", "code").
 		WhereGe("created_at", usage.Since).
@@ -81,14 +81,14 @@ func workspaceTimeZone(ctx context.Context, workspaceID string) (string, error) 
 	if err != nil {
 		return "UTC", err
 	}
-	zones, err := db.Table("profiles").WhereEq("user_id", workspace.OwnerID).Pluck[string](ctx, "timezone")
+	user, err := model.Find[models.User](ctx, workspace.OwnerID)
 	if err != nil {
 		return "UTC", err
 	}
-	if len(zones) == 0 || zones[0] == "" {
-		return "UTC", err
+	if user.Timezone == "" {
+		return "UTC", nil
 	}
-	return zones[0], nil
+	return user.Timezone, nil
 }
 
 func recordAIUsage(
@@ -97,7 +97,7 @@ func recordAIUsage(
 	usage deepseek.Usage,
 	costCents float64,
 ) error {
-	_, err := db.Table("ai_usage").InsertOrIgnore(ctx, db.Values{
+	_, err := db.Table("ai_usages").InsertOrIgnore(ctx, db.Values{
 		"workspace_id": workspaceID, "kind": kind, "reference_id": nullableString(referenceID),
 		"idempotency_key": idempotencyKey, "model": model,
 		"input_tokens": usage.PromptTokens, "output_tokens": usage.CompletionTokens,

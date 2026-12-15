@@ -11,17 +11,7 @@ export const STATUS_META: Record<BotStatus, { label: string; color: string; anim
 export const STATUS_ORDER: BotStatus[] = ['working', 'waiting', 'error', 'resting'];
 
 export function sourceLabel(source: string) {
-    return source === 'web'
-        ? '网页'
-        : source === 'telegram'
-          ? 'Telegram'
-          : source === 'slack'
-            ? 'Slack'
-            : source === 'bot'
-              ? 'Bot'
-              : source === 'routine'
-                ? '例行任务'
-                : source;
+    return source === 'web' ? '网页' : source === 'bot' ? 'Bot' : source === 'routine' ? '例行任务' : source;
 }
 
 /** Translate status details written by older English versions without changing stored data. */

@@ -49,20 +49,28 @@ func ProcessBotTask(ctx context.Context, taskID, resumeItemID string) (any, erro
 		return map[string]any{"skipped": "task is " + task.Status}, nil
 	}
 
-	runID, alive, err := releaseStaleRuns(ctx, task.ID, jobID)
+	runID, err := activeRunIDForJob(ctx, task.ID, jobID)
 	if err != nil {
 		return nil, err
 	}
-	if alive != "" && alive != jobID {
-		return map[string]any{"skipped": "另一个运行正在处理这个任务"}, nil
-	}
-	if resumeItemID != "" && runID == "" {
-		item, loadErr := loadResumeInboxItem(ctx, resumeItemID)
+	var resumeItem *resumeInboxItem
+	if resumeItemID != "" {
+		loaded, loadErr := loadResumeInboxItem(ctx, resumeItemID)
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		if item.RunID != nil {
-			runID = *item.RunID
+		resumeItem = &loaded
+		if loaded.RunID != nil {
+			runID = *loaded.RunID
+		}
+	}
+	if runID == "" {
+		active, lookupErr := activeRunForTask(ctx, task.ID)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if active != nil {
+			return map[string]any{"skipped": "另一个运行正在处理这个任务"}, nil
 		}
 	}
 	if task.AssigneeBotID == nil {
@@ -117,7 +125,7 @@ func ProcessBotTask(ctx context.Context, taskID, resumeItemID string) (any, erro
 		err = model.Create(ctx, &run)
 		runID = run.ID
 		if err != nil {
-			if strings.Contains(err.Error(), "runs_one_active_per_task") {
+			if db.IsUniqueViolation(err) {
 				return map[string]any{"skipped": "already running"}, nil
 			}
 			return nil, err
@@ -150,11 +158,7 @@ func ProcessBotTask(ctx context.Context, taskID, resumeItemID string) (any, erro
 		RunID:        runID,
 		TaskTitle:    task.Title,
 	}
-	toolbox, err := buildAgentToolbox(ctx, chat, toolCtx)
-	if err != nil {
-		return nil, err
-	}
-
+	var toolbox *agentToolbox
 	var state agentRunState
 	if resumeItemID != "" {
 		loaded, err := loadAgentRunState(ctx, runID)
@@ -162,15 +166,24 @@ func ProcessBotTask(ctx context.Context, taskID, resumeItemID string) (any, erro
 			return nil, err
 		}
 		state = *loaded
-		item, err := loadResumeInboxItem(ctx, resumeItemID)
-		if err != nil {
-			return nil, err
-		}
+		item := *resumeItem
 		if item.Status == "pending" {
 			return nil, errors.New("后台任务仍在等待用户处理")
 		}
 		if state.PendingItemID != "" && state.PendingItemID != item.ID {
 			return nil, errors.New("后台任务的续跑事项不匹配")
+		}
+		refreshed, err := LoadAgentContext(ctx, *task.AssigneeBotID, "")
+		if err != nil {
+			return nil, err
+		}
+		if refreshed == nil || refreshed.Bot.WorkspaceID != task.WorkspaceID {
+			return finishTaskFailure(ctx, task, "", runID, "负责这个任务的 Bot 已不存在。", "error"), nil
+		}
+		chat = refreshed
+		toolbox, err = buildAgentToolbox(ctx, chat, toolCtx)
+		if err != nil {
+			return nil, err
 		}
 		suspended, err := resumePendingAgentCall(ctx, toolbox, &state, chat, task, item)
 		if err != nil {
@@ -199,7 +212,14 @@ func ProcessBotTask(ctx context.Context, taskID, resumeItemID string) (any, erro
 				{Role: "user", Content: "开始处理：" + task.Title},
 			},
 		}
+		toolbox, err = buildAgentToolbox(ctx, chat, toolCtx)
+		if err != nil {
+			return nil, err
+		}
 		_ = logTaskActivity(ctx, task.WorkspaceID, chat.Bot.ID, task.ID, "run_started", "开始处理“"+task.Title+"”")
+	}
+	if state.Handoff != nil {
+		return handoffTask(ctx, task, chat.Bot.ID, runID, jobID, *state.Handoff)
 	}
 
 	client := services.From(ctx).DeepSeek
@@ -347,38 +367,23 @@ func ProcessBotTask(ctx context.Context, taskID, resumeItemID string) (any, erro
 	return map[string]any{"status": "done", "steps": state.Steps, "costCents": state.RunCents}, nil
 }
 
-func releaseStaleRuns(ctx context.Context, taskID, currentJobID string) (string, string, error) {
+func activeRunIDForJob(ctx context.Context, taskID, currentJobID string) (string, error) {
+	if currentJobID == "" {
+		return "", nil
+	}
 	rows, err := model.Query[models.Run]().
 		WhereEq("task_id", taskID).
 		WhereIn("status", []string{"queued", "running", "waiting"}).
 		Get(ctx)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	runID := ""
-	alive := ""
 	for _, row := range rows {
 		if row.JobID != nil && *row.JobID == currentJobID {
-			runID = row.ID
-			alive = currentJobID
-			continue
+			return row.ID, nil
 		}
-		if row.JobID != nil {
-			active, lookupErr := db.Table("jobs").
-				WhereRaw("payload::jsonb->>'id' = ?", *row.JobID).
-				WhereNotNull("reserved_at").
-				WhereRaw("reserved_at > now() - interval '60 seconds'").
-				Count(ctx)
-			if lookupErr == nil && active > 0 {
-				alive = *row.JobID
-				continue
-			}
-		}
-		_, _ = model.Query[models.Run]().WhereEq("id", row.ID).Update(ctx, db.Values{
-			"status": "failed", "ended_at": date.Now(ctx), "error": "Worker 意外停止，任务可以重试。",
-		})
 	}
-	return runID, alive, nil
+	return "", nil
 }
 
 func waitForFreeDesk(ctx context.Context, workspaceID, botID string) error {
@@ -499,7 +504,7 @@ func logTaskActivity(ctx context.Context, workspaceID, botID, taskID, activityTy
 		Type: activityType, Summary: truncateRunes(summary, 500),
 	})
 	if err == nil {
-		BroadcastWorkspaceChange(ctx, workspaceID, "activity", "created", botArg, taskArg)
+		BroadcastWorkspaceChange(ctx, workspaceID, "activities", "created", botArg, taskArg)
 	}
 	return err
 }
@@ -585,7 +590,7 @@ func describeToolResult(name string, args, output any) string {
 	case "ask_user":
 		return "向你提问"
 	case "request_app_access":
-		return ""
+		return "发起了应用权限申请"
 	case "propose_routine":
 		if ok, _ := result["ok"].(bool); ok {
 			return fmt.Sprintf("提议了例行任务“%v”，等待你确认", result["proposed"])
@@ -658,7 +663,7 @@ func DispatchDueRoutines(ctx context.Context, now time.Time) (int, int, error) {
 				WorkspaceID: routine.WorkspaceID, BotID: &routine.BotID, Type: "routine_skipped",
 				Summary: truncateRunes(fmt.Sprintf("skipped “%s” — %s", routine.Name, result.Reason), 500),
 			})
-			BroadcastWorkspaceChange(ctx, routine.WorkspaceID, "activity", "created", &botID, nil)
+			BroadcastWorkspaceChange(ctx, routine.WorkspaceID, "activities", "created", &botID, nil)
 		}
 	}
 	return len(due), started, nil

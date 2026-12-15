@@ -4,22 +4,17 @@ import (
 	"context"
 
 	"go.laravel.com/schema"
-	"go.laravel.com/session"
 )
 
 func createUsersTable(ctx context.Context) error {
-	err := schema.Create(ctx, "users", func(table *schema.Blueprint) {
-		table.ID()
-		table.String("name")
+	return schema.Create(ctx, "users", func(table *schema.Blueprint) {
+		uuidID(table)
+		table.String("name").Length(80)
 		table.String("email").Unique()
 		table.Timestamp("email_verified_at").Nullable()
 		table.String("password")
 		table.RememberToken()
-		table.Timestamps()
+		table.String("timezone").Length(64).Default("UTC")
+		addTimestamps(table)
 	})
-	if err != nil {
-		return err
-	}
-
-	return session.CreateTable(ctx)
 }

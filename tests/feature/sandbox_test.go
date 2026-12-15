@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 
@@ -98,7 +99,7 @@ func TestSandboxTaskWithoutGitHubWritesFilesAndOffersDownload(t *testing.T) {
 		t.Fatalf("sandbox session bot = %q, err = %v", sessionBot, err)
 	}
 	usage, err := db.SelectOne[int](client.Context(),
-		`select count(*)::int from ai_usage
+		`select count(*)::int from ai_usages
 		 where workspace_id = cast(? as uuid) and kind = 'code' and reference_id = ?`,
 		workspaceID, sessionID)
 	if err != nil || usage != 3 {
@@ -158,7 +159,8 @@ func TestSandboxArchiveOnlyAllowsWorkspaceOwner(t *testing.T) {
 
 	uri := "/workspace/" + workspaceID + "/sandboxes/" + sessionID + "/archive"
 	client.NewBrowser().WithoutRedirects().Get(uri).AssertRedirect("/login")
-	response := client.ActingAs(&models.User{ID: ownerID, Email: "sandbox-owner@example.com", EmailVerified: true}).
+	verifiedAt := date.Now(client.Context())
+	response := client.ActingAs(&models.User{ID: ownerID, Email: "sandbox-owner@example.com", EmailVerifiedAt: &verifiedAt}).
 		Get(uri).
 		AssertOK().
 		AssertDownload("dotty-sandbox-" + sessionID[:8] + ".zip")
@@ -169,7 +171,7 @@ func TestSandboxArchiveOnlyAllowsWorkspaceOwner(t *testing.T) {
 	if len(reader.File) != 1 || reader.File[0].Name != "docs/hello.txt" {
 		t.Fatalf("archive entries = %#v", reader.File)
 	}
-	client.NewBrowser().ActingAs(&models.User{ID: otherID, Email: "sandbox-other@example.com", EmailVerified: true}).
+	client.NewBrowser().ActingAs(&models.User{ID: otherID, Email: "sandbox-other@example.com", EmailVerifiedAt: &verifiedAt}).
 		Get(uri).
 		AssertNotFound()
 }

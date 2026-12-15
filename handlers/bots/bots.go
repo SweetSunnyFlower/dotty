@@ -1,24 +1,17 @@
 package bots
 
 import (
-	"context"
-	"errors"
 	"net/http"
 	"regexp"
 	"strings"
 
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"go.laravel.com/db"
-	"go.laravel.com/model"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
 	"app/actions"
-	"app/models"
 	"app/support/api"
-	"app/support/backendauth"
 )
 
 var (
@@ -53,46 +46,30 @@ func (f *Input) Rules() validation.Rules {
 }
 
 func Store(r *web.Request) *web.Response {
-	return save(r, "")
+	return save(r, nil)
 }
 
 func Update(r *web.Request) *web.Response {
-	return save(r, r.PathValue("bot"))
+	id := r.PathValue("bot")
+	return save(r, &id)
 }
 
-func save(r *web.Request, botID string) *web.Response {
+func save(r *web.Request, botID *string) *web.Response {
 	input, err := r.Validate[Input]()
 	if err != nil {
 		return web.Fail(err)
 	}
 	input.Name = strings.TrimSpace(input.Name)
 	input.Instructions = strings.TrimSpace(input.Instructions)
-	if message := validate(&input); message != "" {
-		return api.RequestError(r, http.StatusUnprocessableEntity, message, "name")
+	if input.Name == "" {
+		return api.RequestError(r, http.StatusUnprocessableEntity, "请填写 Bot 名称，最多 60 个字符", "name")
 	}
 	workspaceID := r.PathValue("workspace")
-	if !validUUID(workspaceID) || (botID != "" && !validUUID(botID)) {
-		return api.RequestError(r, http.StatusNotFound, "Bot 或工作空间不存在。", "")
-	}
 	if _, err := actions.AuthorizeWorkspace(r, workspaceID); err != nil {
 		if db.IsNotFound(err) {
 			return api.RequestError(r, http.StatusNotFound, "Bot 或工作空间不存在。", "")
 		}
 		return web.Fail(err)
-	}
-	if botID != "" {
-		bot, err := model.Find[models.Bot](r, botID)
-		if err != nil || bot.WorkspaceID != workspaceID {
-			if err != nil && !db.IsNotFound(err) {
-				return web.Fail(err)
-			}
-			return api.RequestError(r, http.StatusNotFound, "Bot 或工作空间不存在。", "")
-		}
-	}
-
-	var botArg any
-	if botID != "" {
-		botArg = botID
 	}
 	if input.Apps == nil {
 		input.Apps = []string{}
@@ -100,51 +77,22 @@ func save(r *web.Request, botID string) *web.Response {
 	if input.Tools == nil {
 		input.Tools = []string{}
 	}
-	avatar := map[string]string{
-		"shape": input.Shape,
-		"color": strings.ToLower(input.Color),
-	}
-
-	var id string
-	err = db.Transaction(r, func(ctx context.Context) error {
-		if _, err := db.Exec(ctx, `select set_config('app.user_id', ?, true)`, backendauth.UserID(ctx)); err != nil {
-			return err
-		}
-		saved, err := db.SelectOne[string](ctx,
-			`select public.save_bot(
-			   p_workspace_id => cast(? as uuid),
-			   p_bot_id => cast(? as uuid),
-			   p_department_id => cast(? as uuid),
-			   p_role => cast(? as bot_role),
-			   p_name => ?,
-			   p_instructions => ?,
-			   p_tool_keys => ?,
-			   p_avatar => cast(? as jsonb),
-			   p_model => ?,
-			   p_app_keys => ?
-			 )::text`,
-			workspaceID,
-			botArg,
-			input.DepartmentID,
-			input.Role,
-			input.Name,
-			input.Instructions,
-			input.Tools,
-			db.NewJSON(avatar),
-			input.Model,
-			input.Apps,
-		)
-		if err != nil {
-			return err
-		}
-		id = saved
-		return nil
+	id, err := actions.SaveBot(r, workspaceID, botID, actions.BotInput{
+		Name: input.Name, DepartmentID: input.DepartmentID, Role: input.Role,
+		Shape: input.Shape, Color: input.Color, Instructions: input.Instructions,
+		Tools: input.Tools, Apps: input.Apps, Model: input.Model,
 	})
 	if err != nil {
-		return fail(r, err)
+		if status, message, ok := actions.Failure(err); ok {
+			return api.RequestError(r, status, message, "")
+		}
+		if db.IsNotFound(err) {
+			return api.RequestError(r, http.StatusNotFound, "Bot 或工作空间不存在。", "")
+		}
+		return web.Fail(err)
 	}
 	operation := "created"
-	if botID != "" {
+	if botID != nil {
 		operation = "updated"
 	}
 	actions.BroadcastWorkspaceChange(r, workspaceID, "bots", operation, &id, nil)
@@ -154,64 +102,21 @@ func save(r *web.Request, botID string) *web.Response {
 func Destroy(r *web.Request) *web.Response {
 	workspaceID := r.PathValue("workspace")
 	botID := r.PathValue("bot")
-	if !validUUID(workspaceID) || !validUUID(botID) {
-		return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
-	}
 	if _, err := actions.AuthorizeWorkspace(r, workspaceID); err != nil {
 		if db.IsNotFound(err) {
 			return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
 		}
 		return web.Fail(err)
 	}
-	bot, err := model.Find[models.Bot](r, botID)
-	if err != nil {
+	if err := actions.DeleteBot(r, workspaceID, botID); err != nil {
+		if status, message, ok := actions.Failure(err); ok {
+			return api.RequestError(r, status, message, "")
+		}
 		if db.IsNotFound(err) {
 			return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
 		}
 		return web.Fail(err)
 	}
-	if bot.WorkspaceID != workspaceID {
-		return api.RequestError(r, http.StatusNotFound, "Bot 不存在。", "")
-	}
-	if bot.Role == "head" {
-		return api.RequestError(r, http.StatusUnprocessableEntity, "总裁 Bot 不能删除。", "")
-	}
-	if err := model.Delete(r, &bot); err != nil {
-		return fail(r, err)
-	}
 	actions.BroadcastWorkspaceChange(r, workspaceID, "bots", "deleted", &botID, nil)
 	return api.RequestSuccess(r, map[string]any{"ok": true}, "", "")
-}
-
-func validate(input *Input) string {
-	if strings.TrimSpace(input.Name) == "" {
-		return "请填写 Bot 名称，最多 60 个字符"
-	}
-	return ""
-}
-
-func validUUID(value string) bool {
-	_, err := uuid.Parse(value)
-	return err == nil
-}
-
-func fail(r *web.Request, err error) *web.Response {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		message := pgErr.Message
-		switch {
-		case strings.Contains(message, "exactly one Head bot"):
-			message = "一个工作空间只能有一个总裁 Bot。"
-		case strings.Contains(message, "Head bot must sit"):
-			message = "总裁 Bot 必须位于总裁办公室。"
-		case strings.Contains(message, "Head bot's role"):
-			message = "总裁 Bot 的角色不能修改。"
-		case strings.Contains(message, "Head bot can't be deleted"):
-			message = "总裁 Bot 不能删除。"
-		case strings.Contains(message, "Bot not found"):
-			message = "这个 Bot 已不存在。"
-		}
-		return api.RequestError(r, http.StatusUnprocessableEntity, message, "")
-	}
-	return web.Fail(err)
 }

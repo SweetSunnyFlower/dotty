@@ -11,6 +11,8 @@ import (
 	"github.com/google/uuid"
 	"go.laravel.com/auth"
 	"go.laravel.com/date"
+	"go.laravel.com/db"
+	"go.laravel.com/model"
 	"go.laravel.com/web"
 
 	"app/models"
@@ -56,14 +58,14 @@ func User(r *web.Request) (*models.User, error) {
 	if !hmac.Equal([]byte(signature), []byte(expected)) {
 		return nil, web.Errorf(http.StatusUnauthorized, "身份签名无效。")
 	}
-	user, err := (models.Users{}).Find(r, userID)
+	user, err := model.Find[models.User](r, userID)
 	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, web.Errorf(http.StatusUnauthorized, "用户不存在。")
+		}
 		return nil, err
 	}
-	if user == nil {
-		return nil, web.Errorf(http.StatusUnauthorized, "用户不存在。")
-	}
-	return user, nil
+	return &user, nil
 }
 
 func Signature(secret, userID, timestamp, method, requestURI string) string {

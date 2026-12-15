@@ -17,7 +17,6 @@ import (
 
 	"app/models"
 	"app/support/api"
-	"app/support/authhash"
 	verifysupport "app/support/verification"
 )
 
@@ -74,25 +73,12 @@ func Login(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
-	provider := models.Users{}
 	user, err := auth.Validate[models.User](r, input.Email, input.Password)
 	if err != nil {
 		return web.Fail(err)
 	}
 	if user == nil {
-		legacy, err := provider.FindForLogin(r, input.Email)
-		if err != nil {
-			return web.Fail(err)
-		}
-		if legacy == nil || !authhash.Verify(legacy.Password, input.Password) {
-			return api.RequestError(r, http.StatusUnauthorized, "邮箱或密码不正确。", "password")
-		}
-		if hashed, err := hash.Make(r, input.Password); err == nil {
-			if err := provider.UpdatePassword(r, legacy, hashed); err != nil {
-				return web.Fail(err)
-			}
-		}
-		user = legacy
+		return api.RequestError(r, http.StatusUnauthorized, "邮箱或密码不正确。", "password")
 	}
 	if err := auth.Login(r, user, false); err != nil {
 		return web.Fail(err)
@@ -114,12 +100,11 @@ func Register(r *web.Request) *web.Response {
 	if input.Name == "" {
 		input.Name = strings.Split(input.Email, "@")[0]
 	}
-	provider := models.Users{}
-	existing, err := provider.FindForLogin(r, input.Email)
+	existing, err := model.Query[models.User]().WhereEq("email", input.Email).Exists(r)
 	if err != nil {
 		return web.Fail(err)
 	}
-	if existing != nil {
+	if existing {
 		return api.RequestError(r, http.StatusConflict, "该邮箱已经注册，请直接登录。", "email")
 	}
 	hashed, err := hash.Make(r, input.Password)
@@ -128,15 +113,11 @@ func Register(r *web.Request) *web.Response {
 	}
 
 	user := models.User{Name: input.Name, Email: input.Email, Password: hashed}
-	err = db.Transaction(r, func(ctx context.Context) error {
-		if err := model.Create(ctx, &user); err != nil {
-			return err
-		}
-		return model.Create(ctx, &models.Account{
-			AccountID: user.ID, ProviderID: "credential", UserID: user.ID, Password: &hashed,
-		})
-	})
+	err = model.Create(r, &user)
 	if err != nil {
+		if db.IsUniqueViolation(err) {
+			return api.RequestError(r, http.StatusConflict, "该邮箱已经注册，请直接登录。", "email")
+		}
 		return web.Fail(err)
 	}
 	if err := verifysupport.Send(r, &user); err != nil {
@@ -156,6 +137,7 @@ func Logout(r *web.Request) *web.Response {
 	if err := auth.Logout(r); err != nil {
 		return web.Fail(err)
 	}
+	inertia.ClearHistory(r)
 	return web.RedirectRoute("login")
 }
 

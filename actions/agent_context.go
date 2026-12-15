@@ -125,8 +125,8 @@ func LoadAgentContext(ctx context.Context, botID, ownerID string) (*AgentContext
 			Role:         bot.Role,
 			Name:         bot.Name,
 			Instructions: bot.Instructions,
-			ToolKeys:     nonNil(bot.ToolKeys),
-			AppKeys:      nonNil(bot.AppKeys),
+			ToolKeys:     nonNil(bot.ToolKeys.V),
+			AppKeys:      nonNil(bot.AppKeys.V),
 			Model:        bot.Model,
 		},
 		Workspace:    workspace.Name,
@@ -155,15 +155,15 @@ func LoadAgentContext(ctx context.Context, botID, ownerID string) (*AgentContext
 			Role:         ref.Role,
 			DepartmentID: ref.DepartmentID,
 			Instructions: ref.Instructions,
-			AppKeys:      nonNil(ref.AppKeys),
+			AppKeys:      nonNil(ref.AppKeys.V),
 		})
 	}
-	zones, err := db.Table("profiles").WhereEq("user_id", context.OwnerID).Pluck[string](ctx, "timezone")
+	owner, err := model.Find[models.User](ctx, context.OwnerID)
 	if err != nil {
 		return nil, err
 	}
-	if len(zones) > 0 && zones[0] != "" {
-		context.TimeZone = zones[0]
+	if owner.Timezone != "" {
+		context.TimeZone = owner.Timezone
 	}
 	return context, nil
 }

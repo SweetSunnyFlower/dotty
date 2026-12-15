@@ -4,7 +4,6 @@ import (
 	"context"
 
 	laravel "go.laravel.com"
-	"go.laravel.com/db"
 	"go.laravel.com/event"
 
 	"app/events"
@@ -17,18 +16,12 @@ func BroadcastWorkspaceChange(ctx context.Context, workspaceID, table, operation
 	if workspaceID == "" || ctx.Err() != nil {
 		return
 	}
-	err := db.AfterCommit(ctx, func(committed context.Context) error {
-		dispatchErr := event.Dispatch(committed, events.WorkspaceChanged{
-			WorkspaceID: workspaceID,
-			Table:       table,
-			Operation:   operation,
-			BotID:       botID,
-			TaskID:      taskID,
-		})
-		if dispatchErr != nil && committed.Err() == nil {
-			laravel.Report(committed, dispatchErr)
-		}
-		return nil
+	err := event.Dispatch(ctx, events.WorkspaceChanged{
+		WorkspaceID: workspaceID,
+		Table:       table,
+		Operation:   operation,
+		BotID:       botID,
+		TaskID:      taskID,
 	})
 	if err != nil && ctx.Err() == nil {
 		laravel.Report(ctx, err)

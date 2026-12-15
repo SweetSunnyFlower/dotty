@@ -67,11 +67,8 @@ func ChannelStatus(ctx context.Context, workspaceID, userID string) (map[string]
 		}
 	}
 	return map[string]any{
-		"ok": true,
-		"status": map[string]any{
-			"stateReady": true,
-			"channels":   channels,
-		},
+		"stateReady": true,
+		"channels":   channels,
 	}, nil
 }
 

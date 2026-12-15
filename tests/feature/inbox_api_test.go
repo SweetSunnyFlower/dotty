@@ -119,7 +119,7 @@ func createInboxItem(
 	}
 	query += `, created_at) values (cast(? as uuid), cast(? as uuid), ?`
 	if action != "" {
-		query += `, ?::inbox_action`
+		query += `, ?`
 	}
 	query += `, ?, cast(? as jsonb),`
 	if age != "" {

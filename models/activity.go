@@ -16,5 +16,3 @@ type Activity struct {
 	Payload     *db.JSON[map[string]any] `json:"payload"`
 	CreatedAt   time.Time                `json:"createdAt"`
 }
-
-func (Activity) TableName() string { return "activity" }

@@ -1,7 +1,6 @@
 package chat
 
 import (
-	"context"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -15,7 +14,7 @@ import (
 )
 
 func Thread(r *web.Request) *web.Response {
-	messages, err := LoadThread(r, r.PathValue("bot"))
+	messages, err := actions.ChatThread(r, r.PathValue("bot"))
 	if err != nil {
 		if db.IsNotFound(err) {
 			return api.Error(http.StatusNotFound, "Bot 不存在。")
@@ -23,45 +22,6 @@ func Thread(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	return web.JSON(map[string]any{"ok": true, "messages": messages})
-}
-
-func LoadThread(ctx context.Context, botID string) ([]map[string]any, error) {
-	if _, err := uuid.Parse(botID); err != nil {
-		return nil, &db.NotFoundError{Table: "bots"}
-	}
-	bot, err := model.Find[models.Bot](ctx, botID)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := actions.AuthorizeWorkspace(ctx, bot.WorkspaceID); err != nil {
-		return nil, err
-	}
-	rows, err := model.Query[models.Message]().
-		WhereEq("bot_id", botID).
-		Latest("created_at").
-		Limit(200).
-		Get(ctx)
-	if err != nil {
-		return nil, err
-	}
-	messages := make([]map[string]any, 0, len(rows))
-	for index := len(rows) - 1; index >= 0; index-- {
-		row := rows[index]
-		id := row.ID
-		if row.UIID != nil && *row.UIID != "" {
-			id = *row.UIID
-		}
-		parts := row.Parts.V
-		metadata := map[string]any{"createdAt": row.CreatedAt}
-		if row.Kind == "divider" {
-			parts = []map[string]any{}
-			metadata["divider"] = true
-		}
-		messages = append(messages, map[string]any{
-			"id": id, "role": row.Role, "parts": parts, "metadata": metadata,
-		})
-	}
-	return messages, nil
 }
 
 func StartThread(r *web.Request) *web.Response {

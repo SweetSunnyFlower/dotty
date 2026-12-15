@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/db"
 	"go.laravel.com/hash"
 	"go.laravel.com/laraveltest"
 
 	"app/models"
-	"app/support/authhash"
 	"app/tests"
 )
 
@@ -50,9 +50,7 @@ func TestRegisterRequiresConfirmationAndVerifiedEmail(t *testing.T) {
 	})
 	registered.AssertOK()
 	storedPassword, err := db.SelectOne[string](client.Context(),
-		`select a.password from public.account a
-		 join public."user" u on u.id = a.user_id
-		 where u.email = 'new@example.com' and a.provider_id = 'credential'`)
+		`select password from users where email = 'new@example.com'`)
 	if err != nil || !strings.HasPrefix(storedPassword, "$2y$") || !hash.Check("correct-horse", storedPassword) {
 		t.Fatalf("registered password was not hashed with Laravel Go: %q, err=%v", storedPassword, err)
 	}
@@ -65,7 +63,7 @@ func TestRegisterRequiresConfirmationAndVerifiedEmail(t *testing.T) {
 	client.Get("/workspace").AssertInertia("Auth/VerifyEmail").AssertProp("email", "new@example.com")
 	client.Get(verifyPath).AssertInertia("Workspace/New")
 	verified, err := db.SelectOne[bool](client.Context(),
-		`select email_verified from public."user" where email = ?`, "new@example.com")
+		`select email_verified_at is not null from users where email = ?`, "new@example.com")
 	if err != nil || !verified {
 		t.Fatalf("email_verified=%v err=%v", verified, err)
 	}
@@ -78,7 +76,7 @@ func TestRegisterRequiresConfirmationAndVerifiedEmail(t *testing.T) {
 		"email": "new@example.com", "password": "correct-horse", "next": "/workspace",
 	}).AssertOK()
 	userID, err := db.SelectOne[string](client.Context(),
-		`select id::text from public."user" where email = ?`, "new@example.com")
+		`select id::text from users where email = ?`, "new@example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,46 +89,10 @@ func TestRegisterRequiresConfirmationAndVerifiedEmail(t *testing.T) {
 	}
 }
 
-func TestLegacyScryptLoginMigratesToFrameworkHash(t *testing.T) {
-	client := tests.New(t)
-	legacyHash, err := authhash.Hash("legacy-password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	userID, err := db.SelectOne[string](client.Context(),
-		`insert into public."user" (name, email, email_verified)
-		 values ('Legacy User', 'legacy@example.com', true) returning id::text`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(client.Context(),
-		`insert into public.account (account_id, provider_id, user_id, password)
-		 values (?, 'credential', cast(? as uuid), ?)`,
-		userID, userID, legacyHash,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	client.PostJSON("/login", map[string]any{
-		"email": "legacy@example.com", "password": "legacy-password",
-	}).AssertOK()
-	migrated, err := db.SelectOne[string](client.Context(),
-		`select password from public.account
-		 where user_id = cast(? as uuid) and provider_id = 'credential'`, userID)
-	if err != nil || !strings.HasPrefix(migrated, "$2y$") || !hash.Check("legacy-password", migrated) {
-		t.Fatalf("legacy password was not upgraded: %q, err=%v", migrated, err)
-	}
-
-	client.Post("/logout", nil).AssertRedirect("/login")
-	client.PostJSON("/login", map[string]any{
-		"email": "legacy@example.com", "password": "legacy-password",
-	}).AssertOK()
-}
-
 func TestRememberTokenPersistsForFrameworkAuth(t *testing.T) {
 	client := tests.New(t)
 	userID := createUser(t, client, "remember@example.com")
-	provider := models.Users{}
+	provider := auth.ModelUsers[models.User]{}
 	user := &models.User{ID: userID}
 	if err := provider.UpdateRememberToken(client.Context(), user, "remember-token"); err != nil {
 		t.Fatal(err)

@@ -2,13 +2,14 @@ package services
 
 import (
 	"context"
-	"strings"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+	"go.laravel.com/httpclient"
 
 	"app/support/deepseek"
 	"app/support/messaging"
+	"app/support/publicweb"
 )
 
 type Services struct {
@@ -18,6 +19,7 @@ type Services struct {
 	Channels          *messaging.WebhookClient
 	SearchURL         string
 	SearchEngines     string
+	PublicHTTP        *httpclient.Client
 	SandboxEnabled    bool
 	SandboxRoot       string
 	ContainerBin      string
@@ -26,7 +28,7 @@ type Services struct {
 
 func New(env *config.Env, app *laravel.App) Services {
 	secret := env.String("BACKEND_SHARED_SECRET", "")
-	siteURL := strings.TrimRight(env.String("APP_URL", "http://localhost:8000"), "/")
+	siteURL := app.Config().App.URL
 	return Services{
 		BackendAuthSecret: secret,
 		DeepSeek: deepseek.New(
@@ -37,6 +39,7 @@ func New(env *config.Env, app *laravel.App) Services {
 		Channels:       messaging.NewWebhookClient(),
 		SearchURL:      env.String("SEARXNG_URL", ""),
 		SearchEngines:  env.String("SEARXNG_ENGINES", ""),
+		PublicHTTP:     publicweb.Client(),
 		SandboxEnabled: env.Bool("SANDBOX_ENABLED", false),
 		SandboxRoot:    env.String("DOTTY_SANDBOX_ROOT", ""),
 		ContainerBin:   env.String("CONTAINER_BIN", "docker"),

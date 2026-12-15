@@ -11,6 +11,7 @@ import (
 
 	"app/models"
 	"app/services"
+	"app/support/publicweb"
 )
 
 func appendCapabilityTools(ctx context.Context, tools []AgentTool, chat *AgentContext, tc ToolContext) []AgentTool {
@@ -101,6 +102,7 @@ func appendCapabilityTools(ctx context.Context, tools []AgentTool, chat *AgentCo
 	if services.From(ctx).SandboxEnabled {
 		tools = append(tools, runSandboxTaskTool(chat, tc))
 	}
+	tools = append(tools, requestAppAccessTool(chat, tc))
 
 	if hasGitHubAppKey(chat.Bot.AppKeys) {
 		tools = append(tools, githubTools(chat, tc)...)
@@ -140,7 +142,7 @@ func canCode(chat *AgentContext) bool {
 
 func addWatch(ctx context.Context, chat *AgentContext, args map[string]any) (any, error) {
 	urlValue := stringArg(args, "url")
-	if _, err := validatePublicURL(ctx, urlValue); err != nil {
+	if _, err := publicweb.ValidateURL(ctx, urlValue); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	target := strings.TrimSpace(stringArg(args, "target"))

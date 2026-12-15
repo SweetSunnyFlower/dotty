@@ -1,9 +1,8 @@
 import type { PreviewCall, PrPreview } from '@/lib/approvals/describe';
 import type { AccessPreview } from '@/lib/integrations/app-access';
 
-// Office view-model types. These mirror the v1 data model in
-// docs/plans/2026-11-09-dotty-v1.md §5; the read-only demo uses mock data, while live workspaces
-// are filled by the database loader.
+// Office view-model types returned by the Laravel for Go application. The read-only demo uses
+// mock data, while live workspaces are filled from the framework models.
 
 export type BotStatus = 'working' | 'waiting' | 'resting' | 'error';
 export type BotRole = 'head' | 'lead' | 'worker';
@@ -109,7 +108,7 @@ export interface Task {
     title: string;
     status: TaskStatus;
     assigneeBotId: string;
-    source: 'web' | 'telegram' | 'slack' | 'routine' | 'bot';
+    source: 'web' | 'routine' | 'bot';
     /** Set when the Head or a Lead delegated this task. */
     delegatedByBotId?: string;
     subtasks?: number;

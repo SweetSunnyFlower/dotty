@@ -1,9 +1,8 @@
 import type { BotRole } from './types';
 
 /**
- * Built-in bot tools (plan §4). `gated` tools always pause for the user's approval. App tools
- * (Gmail, Notion, Slack…) aren't listed here: they come from the workspace's Composio connections
- * and are chosen per bot (`Bot.apps`).
+ * Built-in bot tools. `gated` tools always pause for the user's approval. Connected app tools are
+ * listed separately and chosen per bot (`Bot.apps`).
  */
 export interface ToolDef {
     key: string;

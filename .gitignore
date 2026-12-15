@@ -21,4 +21,5 @@
 /public/hot
 /storage/framework/air
 /storage/framework/air-queue
+/storage/framework/air-scheduler
 Thumbs.db

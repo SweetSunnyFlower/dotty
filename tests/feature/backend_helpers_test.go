@@ -49,7 +49,7 @@ func signed(client *laraveltest.Client, userID, method, requestURI string) *lara
 func createUser(t testing.TB, client *laraveltest.Client, email string) string {
 	t.Helper()
 	id, err := db.SelectOne[string](client.Context(),
-		`insert into public."user" (name, email) values (?, ?) returning id::text`,
+		`insert into users (name, email, password) values (?, ?, '') returning id::text`,
 		"Test User", email,
 	)
 	if err != nil {
@@ -105,7 +105,7 @@ func createBot(t testing.TB, client *laraveltest.Client, workspaceID, department
 		   workspace_id, department_id, role, name, instructions, tool_keys, app_keys,
 		   avatar, model, status, status_detail
 		 ) values (
-		   cast(? as uuid), cast(? as uuid), 'worker', ?, '', array[]::text[], array[]::text[],
+		   cast(? as uuid), cast(? as uuid), 'worker', ?, '', '[]'::jsonb, '[]'::jsonb,
 		   cast(? as jsonb), 'deepseek-chat', 'resting', 'Resting'
 		 ) returning id::text`,
 		workspaceID, departmentID, name, `{"shape":"sphere","color":"#5c8fd6"}`,
@@ -124,7 +124,7 @@ func createTask(t testing.TB, client *laraveltest.Client, workspaceID, botID, ti
 	}
 	id, err := db.SelectOne[string](client.Context(),
 		`insert into tasks (workspace_id, title, body, status, assignee_bot_id, parent_task_id, source)
-		 values (cast(? as uuid), ?, '任务说明', cast(? as task_status), cast(? as uuid), cast(? as uuid), 'web')
+		 values (cast(? as uuid), ?, '任务说明', ?, cast(? as uuid), cast(? as uuid), 'web')
 		 returning id::text`,
 		workspaceID, title, status, botID, parent,
 	)
@@ -195,4 +195,27 @@ func sseToolCall(id, name, arguments string) []string {
 		), "",
 		"data: [DONE]", "",
 	}
+}
+
+type sseToolInvocation struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+func sseToolCalls(invocations ...sseToolInvocation) []string {
+	toolCalls := make([]map[string]any, 0, len(invocations))
+	for index, call := range invocations {
+		toolCalls = append(toolCalls, map[string]any{
+			"index": index, "id": call.ID, "type": "function",
+			"function": map[string]any{"name": call.Name, "arguments": call.Arguments},
+		})
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{{
+			"delta": map[string]any{"tool_calls": toolCalls}, "finish_reason": "tool_calls",
+		}},
+		"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28},
+	})
+	return []string{"data: " + string(payload), "", "data: [DONE]", ""}
 }

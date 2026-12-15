@@ -46,6 +46,7 @@ kubectl apply -f k8s/76-reverb.yaml
 
 升级时重新构建镜像并重跑迁移 Job。迁移是前向的，不会删除已有业务数据。连接已有 Dotty 数据库时，把
 Secret 中的 `DATABASE_URL` 指向外部数据库，跳过 `30-postgres.yaml`，但仍应运行指向该数据库的迁移 Job。
+旧 Dotty SQL schema 不再兼容当前框架迁移；只有测试或可丢弃数据库才应清空后重新执行迁移 Job。
 生产环境建议把 `REVERB_*` 指向托管 Reverb，并可移除 `76-reverb.yaml`。
 
 邮件通过 ConfigMap 中的 `MAIL_MAILER=qq`、`MAIL_FROM_ADDRESS`、`MAIL_FROM_NAME` 和 Secret 中的 `MAIL_PASSWORD` 发送；`MAIL_PASSWORD` 填写 QQ 邮箱授权码，不是登录密码。

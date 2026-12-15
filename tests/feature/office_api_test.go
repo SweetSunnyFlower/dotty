@@ -13,7 +13,7 @@ func TestOfficeSnapshotRequiresTrustedIdentity(t *testing.T) {
 		AssertUnauthorized()
 }
 
-func TestCreateWorkspaceRunsTheExistingDatabaseSeed(t *testing.T) {
+func TestCreateWorkspaceBuildsStarterOffice(t *testing.T) {
 	client := newBackendClient(t)
 	userID := createUser(t, client, "new-workspace@example.com")
 	uri := "/api/v1/workspaces"
@@ -40,7 +40,7 @@ func TestCreateWorkspaceRunsTheExistingDatabaseSeed(t *testing.T) {
 		t.Fatalf("starter bots = %d, want 7 (err=%v)", bots, err)
 	}
 	timeZone, err := db.SelectOne[string](client.Context(),
-		`select timezone from profiles where user_id = cast(? as uuid)`,
+		`select timezone from users where id = cast(? as uuid)`,
 		userID,
 	)
 	if err != nil || timeZone != "Asia/Shanghai" {
@@ -59,7 +59,7 @@ func TestOfficeSnapshotReturnsOnlyTheOwnedWorkspace(t *testing.T) {
 	taskID := createTask(t, client, workspaceID, botID, "查询金价", "done", "")
 
 	if _, err := db.Exec(client.Context(),
-		`insert into profiles (user_id, timezone) values (cast(? as uuid), 'Asia/Shanghai')`,
+		`update users set timezone = 'Asia/Shanghai' where id = cast(? as uuid)`,
 		userID,
 	); err != nil {
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func TestOfficeSnapshotReturnsOnlyTheOwnedWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(client.Context(),
-		`insert into activity (workspace_id, bot_id, task_id, type, summary)
+		`insert into activities (workspace_id, bot_id, task_id, type, summary)
 		 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), 'run_finished', '任务已完成')`,
 		workspaceID, botID, taskID,
 	); err != nil {

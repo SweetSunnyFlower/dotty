@@ -153,6 +153,10 @@ func resumePendingAgentCall(
 	appendAgentToolResult(ctx, state, chat, task, call, args, output)
 	state.PendingCall = nil
 	state.PendingItemID = ""
+	if state.Handoff != nil {
+		state.RemainingCalls = nil
+		return nil, nil
+	}
 	remaining := state.RemainingCalls
 	state.RemainingCalls = nil
 	return runAgentToolCalls(ctx, toolbox, state, chat, task, remaining)
@@ -212,6 +216,56 @@ func resumeToolOutput(ctx context.Context, chat *AgentContext, item resumeInboxI
 			note = "72 小时内没有收到答复。请自行判断，或者停止并向用户说明原因。"
 		}
 		return map[string]any{"answered": false, "note": note}, nil
+	}
+	if item.Kind == "access" {
+		app, _ := item.Preview.V["app"].(string)
+		appName, _ := item.Preview.V["appName"].(string)
+		if appName == "" {
+			appName = strings.ToUpper(app[:min(len(app), 1)]) + app[min(len(app), 1):]
+		}
+		switch item.Status {
+		case "approved":
+			_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, taskID, "inbox_approved",
+				truncateRunes("已获得你对使用 "+appName+" 的授权", 500))
+			return map[string]any{
+				"ok": true, "granted": true, "app": app, "appName": appName,
+				"note": "用户已授予 " + appName + " 访问权限，工具集已刷新，请继续完成任务。",
+			}, nil
+		case "answered":
+			botID := ""
+			botName := "其他 Bot"
+			if item.EditedPayload != nil {
+				if handoff, ok := item.EditedPayload.V["handoff"].(map[string]any); ok {
+					botID, _ = handoff["botId"].(string)
+					if name, ok := handoff["botName"].(string); ok && name != "" {
+						botName = name
+					}
+				}
+			}
+			if botID == "" {
+				return map[string]any{"ok": false, "error": "权限申请已移交，但缺少目标 Bot 信息。"}, nil
+			}
+			_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, taskID, "inbox_answered",
+				truncateRunes("已将任务移交给 "+botName, 500))
+			return map[string]any{
+				"ok": true, "handedOff": botName, "handoffBotId": botID,
+				"note": "用户已将任务移交给 " + botName + "，请不要继续处理。",
+			}, nil
+		case "expired":
+			_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, taskID, "inbox_expired",
+				truncateRunes("“"+item.Title+"”等待超时", 500))
+			return map[string]any{
+				"ok":   false,
+				"note": "用户在 72 小时内没有处理 " + appName + " 权限申请。不要重试或绕过，请说明受限情况并尽量在无该权限的情况下完成任务。",
+			}, nil
+		default:
+			_ = logTaskActivity(ctx, chat.Bot.WorkspaceID, chat.Bot.ID, taskID, "inbox_rejected",
+				truncateRunes("你暂未授予 "+appName+" 权限", 500))
+			return map[string]any{
+				"ok":   false,
+				"note": "用户没有授予 " + appName + " 权限。不要再次请求或绕过，请尽力在无该权限的情况下继续，或说明限制。",
+			}, nil
+		}
 	}
 
 	if item.Status == "approved" {

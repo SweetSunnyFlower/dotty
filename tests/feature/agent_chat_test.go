@@ -2,6 +2,7 @@ package feature_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"go.laravel.com/db"
@@ -250,7 +251,7 @@ func TestChatRecordsUsageAndRespectsDailySpendCap(t *testing.T) {
 		Cost  float64 `db:"cost"`
 	}](client.Context(),
 		`select count(*)::int, coalesce(sum(cost_cents), 0)::float8 as cost
-		 from ai_usage where workspace_id = cast(? as uuid) and kind = 'chat'`,
+		 from ai_usages where workspace_id = cast(? as uuid) and kind = 'chat'`,
 		workspaceID,
 	)
 	if err != nil || usage.Count != 1 || usage.Cost <= 0 {
@@ -275,7 +276,7 @@ func TestChatRecordsUsageAndRespectsDailySpendCap(t *testing.T) {
 		t.Fatalf("DeepSeek calls = %d, want 1 when cap is exhausted", fake.calls)
 	}
 	count, err := db.SelectOne[int](client.Context(),
-		`select count(*)::int from ai_usage where workspace_id = cast(? as uuid) and kind = 'chat'`,
+		`select count(*)::int from ai_usages where workspace_id = cast(? as uuid) and kind = 'chat'`,
 		workspaceID,
 	)
 	if err != nil || count != 1 {
@@ -316,9 +317,134 @@ func TestChatRetryReplaysStoredReplyWithoutAnotherModelCall(t *testing.T) {
 		t.Fatalf("assistant messages=%d err=%v", assistants, err)
 	}
 	usage, err := db.SelectOne[int](client.Context(),
-		`select count(*)::int from ai_usage where workspace_id = cast(? as uuid) and kind = 'chat'`, workspaceID)
+		`select count(*)::int from ai_usages where workspace_id = cast(? as uuid) and kind = 'chat'`, workspaceID)
 	if err != nil || usage != 1 {
 		t.Fatalf("usage rows=%d err=%v", usage, err)
+	}
+}
+
+func TestChatCanRequestAppAccessAndOwnerCanGrantIt(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		if call == 1 {
+			return http.StatusOK, sseToolCall("call_access", "request_app_access",
+				`{"app":"github","why":"读取项目仓库并检查 Issue"}`)
+		}
+		return http.StatusOK, sseText("已提交 GitHub 权限申请。", "stop", 14, 6)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	userID := createUser(t, client, "access-grant@example.com")
+	workspaceID := createWorkspace(t, client, userID, "权限办公室")
+	departmentID := createHeadDepartment(t, client, workspaceID, "总控办公室")
+	botID := createBot(t, client, workspaceID, departmentID, "工程师")
+
+	if err := actions.RunChatStream(client.Context(), userID, botID, actions.ChatInputMessage{
+		ID: "access-chat-1", Role: "user",
+		Parts: []map[string]any{{"type": "text", "text": "读取项目仓库并检查 Issue"}},
+	}, func(map[string]any) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	item, err := db.SelectOne[struct {
+		ID      string                  `db:"id"`
+		Kind    string                  `db:"kind"`
+		ToolKey *string                 `db:"tool_key"`
+		Status  string                  `db:"status"`
+		Preview db.JSON[map[string]any] `db:"preview"`
+	}](client.Context(),
+		`select id::text, kind::text, tool_key, status::text, preview
+		 from inbox_items where workspace_id = cast(? as uuid) and kind = 'access' limit 1`,
+		workspaceID,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Kind != "access" || item.ToolKey == nil || *item.ToolKey != "github" || item.Status != "pending" {
+		t.Fatalf("access item = %#v", item)
+	}
+	if item.Preview.V["app"] != "github" || item.Preview.V["connected"] != false {
+		t.Fatalf("access preview = %#v", item.Preview.V)
+	}
+
+	if err := db.Table("connections").Insert(client.Context(), db.Values{
+		"workspace_id": workspaceID, "provider": "github", "external_id": "123",
+		"meta": db.NewJSON(map[string]any{"account": "e2e"}), "status": "active",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	uri := "/api/v1/inbox/" + item.ID + "/access/grant"
+	signed(client, userID, http.MethodPost, uri).PostJSON(uri, map[string]any{}).AssertOK()
+
+	keys, err := db.SelectOne[string](client.Context(),
+		`select app_keys::text from bots where id = cast(? as uuid)`, botID)
+	if err != nil || !strings.Contains(keys, `"github"`) {
+		t.Fatalf("bot app_keys = %q, err = %v", keys, err)
+	}
+	status, err := db.SelectOne[string](client.Context(),
+		`select status::text from inbox_items where id = cast(? as uuid)`, item.ID)
+	if err != nil || status != "approved" {
+		t.Fatalf("access status = %q, err = %v", status, err)
+	}
+}
+
+func TestAppAccessCanBeHandedOffOrDeclined(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		if call%2 == 1 {
+			return http.StatusOK, sseToolCall("call_access", "request_app_access",
+				`{"app":"github","why":"查看仓库的 Pull Request"}`)
+		}
+		return http.StatusOK, sseText("已提交权限申请。", "stop", 12, 5)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	userID := createUser(t, client, "access-handoff@example.com")
+	workspaceID := createWorkspace(t, client, userID, "权限移交办公室")
+	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
+	requesterID := createBot(t, client, workspaceID, departmentID, "研究员")
+	targetID := createBot(t, client, workspaceID, departmentID, "审核员")
+	if _, err := db.Exec(client.Context(),
+		`update bots set app_keys = '["github"]'::jsonb where id = cast(? as uuid)`, targetID); err != nil {
+		t.Fatal(err)
+	}
+
+	requestAccess := func(messageID string) string {
+		t.Helper()
+		if err := actions.RunChatStream(client.Context(), userID, requesterID, actions.ChatInputMessage{
+			ID: messageID, Role: "user",
+			Parts: []map[string]any{{"type": "text", "text": "查看仓库的 Pull Request"}},
+		}, func(map[string]any) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		id, err := db.SelectOne[string](client.Context(),
+			`select id::text from inbox_items
+			 where workspace_id = cast(? as uuid) and bot_id = cast(? as uuid)
+			   and kind = 'access' and status = 'pending' order by created_at desc limit 1`,
+			workspaceID, requesterID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	handoffItemID := requestAccess("access-chat-handoff")
+	handoffURI := "/api/v1/inbox/" + handoffItemID + "/access/handoff"
+	signed(client, userID, http.MethodPost, handoffURI).
+		PostJSON(handoffURI, map[string]any{"botId": targetID}).AssertOK()
+	task, err := db.SelectOne[struct {
+		Title    string `db:"title"`
+		Assignee string `db:"assignee"`
+	}](client.Context(),
+		`select title, assignee_bot_id::text as assignee from tasks
+		 where workspace_id = cast(? as uuid) and assignee_bot_id = cast(? as uuid)
+		 order by created_at desc limit 1`, workspaceID, targetID)
+	if err != nil || task.Title != "查看仓库的 Pull Request" || task.Assignee != targetID {
+		t.Fatalf("handoff task = %#v, err = %v", task, err)
+	}
+
+	declineItemID := requestAccess("access-chat-decline")
+	declineURI := "/api/v1/inbox/" + declineItemID + "/access/decline"
+	signed(client, userID, http.MethodPost, declineURI).PostJSON(declineURI, map[string]any{}).AssertOK()
+	status, err := db.SelectOne[string](client.Context(),
+		`select status::text from inbox_items where id = cast(? as uuid)`, declineItemID)
+	if err != nil || status != "rejected" {
+		t.Fatalf("declined access status = %q, err = %v", status, err)
 	}
 }
 
@@ -349,7 +475,7 @@ func TestRoutineProposalApprovalCreatesRoutine(t *testing.T) {
 		   workspace_id, department_id, role, name, instructions, tool_keys, app_keys,
 		   avatar, model, status, status_detail
 		 ) values (
-		   cast(? as uuid), cast(? as uuid), 'head', '幕僚长', '', array[]::text[], array[]::text[],
+		   cast(? as uuid), cast(? as uuid), 'head', '幕僚长', '', '[]'::jsonb, '[]'::jsonb,
 		   cast(? as jsonb), 'deepseek-chat', 'resting', 'Resting'
 		 ) returning id::text`,
 		workspaceID, headDepartmentID, `{"shape":"sphere","color":"#5c8fd6"}`,

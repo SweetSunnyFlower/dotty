@@ -56,6 +56,12 @@ type githubAppConfigRow struct {
 	WebhookSecret string `db:"webhook_secret"`
 }
 
+type githubConnectionRow struct {
+	ExternalID string                  `db:"external_id"`
+	Meta       db.JSON[map[string]any] `db:"meta"`
+	Status     string                  `db:"status"`
+}
+
 func GitHubAppState(ctx context.Context, workspaceID string) (GitHubAppInfo, error) {
 	row, ok, err := loadGitHubAppConfig(ctx, workspaceID)
 	if err != nil || !ok {
@@ -70,6 +76,70 @@ func GitHubAppState(ctx context.Context, workspaceID string) (GitHubAppInfo, err
 		HasClientSecret:  row.ClientSecret != "",
 		HasWebhookSecret: row.WebhookSecret != "",
 	}, nil
+}
+
+func GitHubStatus(ctx context.Context, workspaceID, userID string) (map[string]any, error) {
+	if _, ok, err := OwnedWorkspace(ctx, workspaceID, userID); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, &db.NotFoundError{Table: "workspaces"}
+	}
+	app, err := GitHubAppState(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.Table("connections").
+		Select("external_id", "meta", "status").
+		WhereEq("workspace_id", workspaceID).
+		WhereEq("provider", "github").
+		Limit(1).
+		Get[githubConnectionRow](ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !app.Configured || len(rows) == 0 {
+		return map[string]any{"configured": app.Configured, "app": app, "link": nil}, nil
+	}
+	row := rows[0]
+	var repos []string
+	repoCount := 0
+	if client, err := GitHubClient(ctx, workspaceID); err == nil && row.Status == "active" {
+		if items, err := client.InstallationRepos(ctx, row.ExternalID); err == nil {
+			for _, repo := range items {
+				repos = append(repos, repo.FullName)
+			}
+			repoCount = len(repos)
+			if len(repos) > 6 {
+				repos = repos[:6]
+			}
+		} else {
+			repos = nil
+			repoCount = -1
+		}
+	}
+	var repoValue any = repos
+	var countValue any = repoCount
+	if repoCount < 0 {
+		repoValue = nil
+		countValue = nil
+	}
+	meta := row.Meta.V
+	link := map[string]any{
+		"account":   meta["account"],
+		"selection": githubFallback(meta["repository_selection"], "all"),
+		"manageUrl": githubFallback(meta["html_url"], "https://github.com/settings/installations"),
+		"status":    row.Status,
+		"repos":     repoValue,
+		"repoCount": countValue,
+	}
+	return map[string]any{"configured": app.Configured, "app": app, "link": link}, nil
+}
+
+func githubFallback(value any, defaultValue string) any {
+	if value == nil || value == "" {
+		return defaultValue
+	}
+	return value
 }
 
 func GitHubClient(ctx context.Context, workspaceID string) (*githubapp.Client, error) {

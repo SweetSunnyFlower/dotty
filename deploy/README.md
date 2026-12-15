@@ -83,6 +83,8 @@ REVERB_SERVER_PORT=8081
 
 不要对包含现有数据的数据库执行 `migrate:fresh`。
 
+旧 Dotty SQL schema、RLS 和自定义函数已移除，不再与当前迁移兼容。只有确认数据库里没有需要保留的数据时，才可先清空数据库再运行 `./app migrate --force`。
+
 ## 4. SearXNG、Caddy 和 systemd
 
 安装 `deploy/Caddyfile` 到 `/etc/caddy/Caddyfile`，设置 `DOMAIN` 与 `ACME_EMAIL`。Caddy 会把

@@ -11,17 +11,28 @@ import (
 	"app/handlers/apps"
 	"app/handlers/bots"
 	"app/handlers/channels"
+	"app/handlers/channeltests"
 	"app/handlers/chat"
+	"app/handlers/departmentorders"
 	"app/handlers/departments"
 	"app/handlers/github"
 	"app/handlers/health"
-	"app/handlers/inbox"
+	"app/handlers/inboxaccessdeclines"
+	"app/handlers/inboxaccessgrants"
+	"app/handlers/inboxaccesshandoffs"
+	"app/handlers/inboxanswers"
+	"app/handlers/inboxapprovals"
+	"app/handlers/inboxskips"
 	"app/handlers/monitoring"
 	"app/handlers/office"
+	"app/handlers/routineenabled"
+	"app/handlers/routineruns"
 	"app/handlers/routines"
-	"app/handlers/sandboxes"
+	"app/handlers/sandboxarchives"
 	"app/handlers/settings"
+	"app/handlers/taskretries"
 	"app/handlers/tasks"
+	"app/handlers/taskstatuses"
 	"app/handlers/workspaces"
 	"app/models"
 	"app/support/backendauth"
@@ -35,7 +46,14 @@ func API(route *routing.Router, cfg *config.Config) {
 	v1 := route.Prefix("/v1")
 	v1.Get("/health", health.Show)
 
-	secured := v1.Middleware(auth.Via[models.User](backendauth.User))
+	secured := v1.Middleware(auth.Via[models.User](backendauth.User)).
+		Where("workspace", routing.UUID).
+		Where("department", routing.UUID).
+		Where("bot", routing.UUID).
+		Where("routine", routing.UUID).
+		Where("task", routing.UUID).
+		Where("item", routing.UUID).
+		Where("sandbox", routing.UUID)
 	registerSecured(secured)
 }
 
@@ -52,39 +70,38 @@ func registerSecured(secured *routing.Router) {
 	secured.Get("/workspaces/{workspace}/channels", channels.Index)
 	secured.Put("/workspaces/{workspace}/channels/{provider}", channels.Update).
 		Middleware(middleware.ThrottlePerMinute(20).WithBucket("channel-connect"))
-	secured.Post("/workspaces/{workspace}/channels/{provider}/test", channels.Test).
+	secured.Post("/workspaces/{workspace}/channels/{provider}/test", channeltests.Store).
 		Middleware(middleware.ThrottlePerMinute(20).WithBucket("channel-test"))
-	secured.Delete("/workspaces/{workspace}/channels/{provider}", channels.Unlink)
+	secured.Delete("/workspaces/{workspace}/channels/{provider}", channels.Destroy)
 	secured.Get("/workspaces/{workspace}/settings", settings.Show)
 	secured.Patch("/workspaces/{workspace}/settings", settings.Update)
 	secured.Delete("/workspaces/{workspace}", settings.Destroy)
 	secured.Post("/workspaces/{workspace}/departments", departments.Store)
 	secured.Patch("/workspaces/{workspace}/departments/{department}", departments.Update)
-	secured.Post("/workspaces/{workspace}/departments/order", departments.Reorder)
+	secured.Post("/workspaces/{workspace}/departments/order", departmentorders.Store)
 	secured.Delete("/workspaces/{workspace}/departments/{department}", departments.Destroy)
-	secured.Delete("/departments/{department}", departments.DestroyByID)
 	secured.Post("/workspaces/{workspace}/bots", bots.Store)
 	secured.Patch("/workspaces/{workspace}/bots/{bot}", bots.Update)
 	secured.Delete("/workspaces/{workspace}/bots/{bot}", bots.Destroy)
 	secured.Post("/workspaces/{workspace}/routines", routines.Store)
 	secured.Patch("/workspaces/{workspace}/routines/{routine}", routines.Update)
-	secured.Patch("/routines/{routine}/enabled", routines.UpdateEnabled)
+	secured.Patch("/routines/{routine}/enabled", routineenabled.Update)
 	secured.Delete("/routines/{routine}", routines.Destroy)
-	secured.Post("/routines/{routine}/run", routines.RunNow)
+	secured.Post("/routines/{routine}/run", routineruns.Store)
 	secured.Get("/tasks/{task}", tasks.Show)
-	secured.Get("/sandboxes/{sandbox}/archive", sandboxes.Archive)
+	secured.Get("/sandboxes/{sandbox}/archive", sandboxarchives.Show)
 	secured.Post("/bots/{bot}/chat", chat.Stream).
 		Middleware(middleware.ThrottlePerMinute(20).WithBucket("chat"))
 	secured.Get("/bots/{bot}/messages", chat.Thread)
 	secured.Post("/bots/{bot}/messages/new", chat.StartThread)
-	secured.Patch("/tasks/{task}/status", tasks.UpdateStatus)
-	secured.Post("/tasks/{task}/retry", tasks.Retry)
-	secured.Post("/inbox/{item}/approval", inbox.DecideApproval)
-	secured.Post("/inbox/{item}/answer", inbox.AnswerQuestion)
-	secured.Post("/inbox/{item}/skip", inbox.SkipQuestion)
-	secured.Post("/inbox/{item}/access/grant", inbox.GrantAccess)
-	secured.Post("/inbox/{item}/access/handoff", inbox.HandOffAccess)
-	secured.Post("/inbox/{item}/access/decline", inbox.DeclineAccess)
+	secured.Patch("/tasks/{task}/status", taskstatuses.Update)
+	secured.Post("/tasks/{task}/retry", taskretries.Store)
+	secured.Post("/inbox/{item}/approval", inboxapprovals.Store)
+	secured.Post("/inbox/{item}/answer", inboxanswers.Store)
+	secured.Post("/inbox/{item}/skip", inboxskips.Store)
+	secured.Post("/inbox/{item}/access/grant", inboxaccessgrants.Store)
+	secured.Post("/inbox/{item}/access/handoff", inboxaccesshandoffs.Store)
+	secured.Post("/inbox/{item}/access/decline", inboxaccessdeclines.Store)
 }
 
 func version(*web.Request) *web.Response {

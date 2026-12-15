@@ -16,6 +16,7 @@ import (
 var (
 	requestMu sync.Mutex
 	requests  = map[seriesKey]*series{}
+	// Prometheus reports process and latency wall time, not the application's business clock.
 	startedAt = time.Now()
 )
 

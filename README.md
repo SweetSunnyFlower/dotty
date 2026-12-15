@@ -9,7 +9,7 @@ Flower Bot 是 Dotty 的 Laravel for Go 重构版本。后端、认证、AI 编�
 浏览器
   → Laravel for Go（Inertia 页面、表单与局部重载 + CSRF/Session + Reverb WebSocket）
   → DeepSeek / SearXNG / Laravel Mail（qq / email / Resend / SES）/ GitHub / 企业微信 / 钉钉 / 飞书 / Docker 沙箱
-  → PostgreSQL（保留原有 Dotty 表、函数，使用 Laravel 数据库队列与缓存）
+  → PostgreSQL（由 Laravel for Go 模型与迁移管理，配合框架数据库队列与缓存）
 
 后台进程
   → ./app queue:work
@@ -19,7 +19,7 @@ Flower Bot 是 Dotty 的 Laravel for Go 重构版本。后端、认证、AI 编�
 
 Go 进程负责：
 
-- 使用原有 PostgreSQL 表结构的工作空间、办公快照、Bot、任务、审批、例行任务和设置。
+- 使用 Laravel for Go 模型和迁移管理工作空间、办公快照、Bot、任务、审批、例行任务和设置。
 - 邮箱密码注册、确认密码、邮箱验证、登录、退出和加密 Cookie Session。
 - DeepSeek 流式聊天、工具循环、后台 `bot-run` Agent、失败重试和委派链汇报。
 - Laravel for Go Queue、Schedule 驱动的任务入队、并发控制、重试、例行任务与去重。
@@ -63,13 +63,19 @@ Go 原生实现。
 cp .env.example .env
 ```
 
-首次运行前，先为应用密钥、PostgreSQL 连接和 DeepSeek API Key 填入可用值。使用数据库缓存时，运行迁移以创建应用所需的表：
+首次运行前，先为应用密钥、PostgreSQL 连接和 DeepSeek API Key 填入可用值。运行迁移以创建应用所需的表：
 
 ```bash
 go run . migrate
 ```
 
-如果连接的是已有 Dotty 数据库，先运行 `go run . migrate:status` 检查迁移状态；不要对包含现有数据的数据库运行 `migrate:fresh`。
+数据库结构完全由 Laravel for Go 迁移管理。当前版本不再使用旧 Dotty SQL schema；本地测试库可以直接清空重建：
+
+```bash
+go run . migrate:fresh
+```
+
+已有业务数据的数据库请先备份，再按部署流程执行前向迁移，不要随意运行 `migrate:fresh`。
 
 最少的核心配置：
 
@@ -102,7 +108,7 @@ go run . reverb:start    # Laravel Reverb WebSocket 服务
 
 分开运行时，需要分别启动 Web、`queue:work`、`schedule:work` 和 `reverb:start`；如果开发前端，再运行 `npm run dev:vite`。
 
-已有 Dotty 数据库可以直接使用。新数据库先执行上面的 `go run . migrate`，再按需填充初始数据。不要在已有数据的数据库上执行 `migrate:fresh`，它会删除表和数据。
+新数据库执行 `go run . migrate` 即可创建完整结构。旧版 Dotty SQL schema 与当前框架迁移不兼容；如果数据库里只有测试数据，运行 `migrate:fresh` 重建即可。
 
 健康检查地址为 `http://127.0.0.1:8000/up`。任务处理、定时调度和实时更新分别依赖 queue worker、scheduler 和 Reverb 常驻运行；生产环境使用 systemd 或容器编排保持这些进程运行。
 

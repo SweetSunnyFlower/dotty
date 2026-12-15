@@ -181,12 +181,12 @@ func GrantAppAccess(ctx context.Context, itemID string) error {
 	if bot.WorkspaceID != item.WorkspaceID {
 		return userError(http.StatusNotFound, "这个 Bot 已不存在。")
 	}
-	keys := bot.AppKeys
+	keys := append([]string{}, bot.AppKeys.V...)
 	if !hasAppKey(keys, slug) {
 		keys = append(keys, slug)
 	}
 	err = db.Transaction(ctx, func(txCtx context.Context) error {
-		if err := model.Update(txCtx, &bot, db.Values{"app_keys": keys}); err != nil {
+		if err := model.Update(txCtx, &bot, db.Values{"app_keys": db.NewJSON(keys)}); err != nil {
 			return err
 		}
 		if err := decide(txCtx, item.ID, db.Values{"status": "approved", "edited_payload": nil}); err != nil {
@@ -223,7 +223,7 @@ func HandOffForApp(ctx context.Context, itemID, botID string) error {
 	if target.WorkspaceID != item.WorkspaceID || (item.BotID != nil && *item.BotID == botID) {
 		return userError(http.StatusUnprocessableEntity, "请选择这个工作空间里的另一个 Bot。")
 	}
-	if !hasAppKey(target.AppKeys, slug) {
+	if !hasAppKey(target.AppKeys.V, slug) {
 		return userError(http.StatusUnprocessableEntity, target.Name+" 也没有 GitHub 的访问权限。")
 	}
 	handoff := map[string]any{"handoff": map[string]any{"botId": botID, "botName": target.Name}}

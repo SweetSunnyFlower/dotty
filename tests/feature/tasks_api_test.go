@@ -17,7 +17,7 @@ func TestTaskThreadAndStatusUpdate(t *testing.T) {
 	childID := createTask(t, client, workspaceID, botID, "补测试", "backlog", rootID)
 
 	if _, err := db.Exec(client.Context(),
-		`insert into activity (workspace_id, bot_id, task_id, type, summary)
+		`insert into activities (workspace_id, bot_id, task_id, type, summary)
 		 values (cast(? as uuid), cast(? as uuid), cast(? as uuid), 'run_started', '开始处理')`,
 		workspaceID, botID, rootID,
 	); err != nil {

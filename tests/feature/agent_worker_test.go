@@ -78,7 +78,7 @@ func TestBotWorkerRunsToolLoopAndPersistsReport(t *testing.T) {
 		t.Fatalf("report ui_id=%q err=%v", report.UIID, err)
 	}
 	usage, err := db.SelectOne[float64](client.Context(),
-		`select coalesce(sum(cost_cents), 0)::float8 from ai_usage
+		`select coalesce(sum(cost_cents), 0)::float8 from ai_usages
 		 where workspace_id = cast(? as uuid) and kind = 'run'`,
 		workspaceID,
 	)
@@ -177,7 +177,7 @@ func TestAskUserSuspendsAndResumesFromInboxAnswer(t *testing.T) {
 		t.Fatalf("task status=%q err=%v", status, err)
 	}
 	answered, err := db.SelectOne[int](client.Context(),
-		`select count(*)::int from activity
+		`select count(*)::int from activities
 		 where task_id = cast(? as uuid) and type = 'inbox_answered'`,
 		taskID,
 	)
@@ -202,7 +202,7 @@ func TestSendEmailApprovalSuspendsThenExecutesEditedPayload(t *testing.T) {
 	departmentID := createDepartment(t, client, workspaceID, "助理部", 1)
 	botID := createBot(t, client, workspaceID, departmentID, "助理")
 	if _, err := db.Exec(client.Context(),
-		`update bots set tool_keys = array['email.send']::text[] where id = cast(? as uuid)`,
+		`update bots set tool_keys = '["email.send"]'::jsonb where id = cast(? as uuid)`,
 		botID,
 	); err != nil {
 		t.Fatal(err)
@@ -239,7 +239,7 @@ func TestSendEmailApprovalSuspendsThenExecutesEditedPayload(t *testing.T) {
 		t.Fatalf("mail = %#v", emails[0])
 	}
 	approved, err := db.SelectOne[int](client.Context(),
-		`select count(*)::int from activity
+		`select count(*)::int from activities
 		 where task_id = cast(? as uuid) and type = 'inbox_approved'`, taskID)
 	if err != nil || approved != 1 {
 		t.Fatalf("inbox_approved count=%d err=%v", approved, err)
@@ -265,7 +265,7 @@ func TestBotWorkerRespectsZeroDailySpendCap(t *testing.T) {
 		t.Fatalf("DeepSeek calls = %d, want 0", fake.calls)
 	}
 	count, err := db.SelectOne[int](client.Context(),
-		`select count(*)::int from ai_usage where workspace_id = cast(? as uuid)`, workspaceID)
+		`select count(*)::int from ai_usages where workspace_id = cast(? as uuid)`, workspaceID)
 	if err != nil || count != 0 {
 		t.Fatalf("usage rows=%d err=%v", count, err)
 	}
@@ -313,4 +313,118 @@ func TestExpiredQuestionResumesWithoutBlockingWorker(t *testing.T) {
 	if err != nil || status != "done" {
 		t.Fatalf("task status=%q err=%v", status, err)
 	}
+}
+
+func TestBotWorkerRefreshesToolsAfterAccessGrant(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		if call == 1 {
+			return http.StatusOK, sseToolCall("call_access", "request_app_access",
+				`{"app":"github","why":"检查项目仓库的 Pull Request"}`)
+		}
+		return http.StatusOK, sseText("GitHub 权限已生效，任务完成。", "stop", 22, 9)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	userID := createUser(t, client, "worker-access@example.com")
+	workspaceID := createWorkspace(t, client, userID, "后台权限办公室")
+	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
+	botID := createBot(t, client, workspaceID, departmentID, "研究员")
+	taskID := createTask(t, client, workspaceID, botID, "检查 Pull Request", "backlog", "")
+
+	client.Attempt(actions.RunBotTask{TaskID: taskID}).AssertSucceeded()
+	if len(fake.Bodies) != 1 || requestedToolNames(fake.Bodies[0])["GITHUB_LIST_REPOS"] {
+		t.Fatalf("GitHub 工具不应在授权前出现")
+	}
+	itemID, err := db.SelectOne[string](client.Context(),
+		`select id::text from inbox_items
+		 where task_id = cast(? as uuid) and kind = 'access' and status = 'pending'`, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Table("connections").Insert(client.Context(), db.Values{
+		"workspace_id": workspaceID, "provider": "github", "external_id": "123",
+		"meta": db.NewJSON(map[string]any{"account": "e2e"}), "status": "active",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	grantURI := "/api/v1/inbox/" + itemID + "/access/grant"
+	signed(client, userID, http.MethodPost, grantURI).PostJSON(grantURI, map[string]any{}).AssertOK()
+
+	client.Attempt(actions.RunBotTask{TaskID: taskID, ResumeItemID: itemID}).AssertSucceeded()
+	if len(fake.Bodies) != 2 {
+		t.Fatalf("DeepSeek calls = %d, want 2", len(fake.Bodies))
+	}
+	if !requestedToolNames(fake.Bodies[1])["GITHUB_LIST_REPOS"] {
+		t.Fatal("授权后续跑的工具列表缺少 GITHUB_LIST_REPOS")
+	}
+	status, err := db.SelectOne[string](client.Context(),
+		`select status::text from tasks where id = cast(? as uuid)`, taskID)
+	if err != nil || status != "done" {
+		t.Fatalf("task status=%q err=%v", status, err)
+	}
+}
+
+func TestBotWorkerStopsAfterHandingOffAccessRequest(t *testing.T) {
+	fake := newFakeDeepSeek(t, func(call int, body map[string]any) (int, []string) {
+		if call == 1 {
+			return http.StatusOK, sseToolCalls(
+				sseToolInvocation{ID: "call_access", Name: "request_app_access", Arguments: `{"app":"github","why":"查看仓库发布状态"}`},
+				sseToolInvocation{ID: "call_after", Name: "create_task", Arguments: `{"title":"不应执行的后续任务"}`},
+			)
+		}
+		return http.StatusOK, sseText("不应再次调用模型。", "stop", 12, 5)
+	})
+	client := newAgentClient(t, fake.Server.URL)
+	userID := createUser(t, client, "worker-handoff@example.com")
+	workspaceID := createWorkspace(t, client, userID, "后台移交办公室")
+	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
+	requesterID := createBot(t, client, workspaceID, departmentID, "研究员")
+	targetID := createBot(t, client, workspaceID, departmentID, "审核员")
+	if _, err := db.Exec(client.Context(),
+		`update bots set app_keys = '["github"]'::jsonb where id = cast(? as uuid)`, targetID); err != nil {
+		t.Fatal(err)
+	}
+	taskID := createTask(t, client, workspaceID, requesterID, "查看仓库发布状态", "backlog", "")
+
+	client.Attempt(actions.RunBotTask{TaskID: taskID}).AssertSucceeded()
+	itemID, err := db.SelectOne[string](client.Context(),
+		`select id::text from inbox_items
+		 where task_id = cast(? as uuid) and kind = 'access' and status = 'pending'`, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffURI := "/api/v1/inbox/" + itemID + "/access/handoff"
+	signed(client, userID, http.MethodPost, handoffURI).
+		PostJSON(handoffURI, map[string]any{"botId": targetID}).AssertOK()
+
+	client.Attempt(actions.RunBotTask{TaskID: taskID, ResumeItemID: itemID}).AssertSucceeded()
+	if len(fake.Bodies) != 1 {
+		t.Fatalf("移交后 DeepSeek calls = %d, want 1", len(fake.Bodies))
+	}
+	task, err := db.SelectOne[struct {
+		Status   string `db:"status"`
+		Assignee string `db:"assignee"`
+	}](client.Context(),
+		`select status::text, assignee_bot_id::text as assignee from tasks where id = cast(? as uuid)`, taskID)
+	if err != nil || task.Status != "backlog" || task.Assignee != targetID {
+		t.Fatalf("handed off task=%#v err=%v", task, err)
+	}
+	unexpected, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from tasks where workspace_id = cast(? as uuid) and title = '不应执行的后续任务'`, workspaceID)
+	if err != nil || unexpected != 0 {
+		t.Fatalf("remaining tool calls created %d tasks, err=%v", unexpected, err)
+	}
+}
+
+func requestedToolNames(body map[string]any) map[string]bool {
+	names := map[string]bool{}
+	tools, _ := body["tools"].([]any)
+	for _, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		function, _ := tool["function"].(map[string]any)
+		name, _ := function["name"].(string)
+		if name != "" {
+			names[name] = true
+		}
+	}
+	return names
 }

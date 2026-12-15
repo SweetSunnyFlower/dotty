@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"testing"
 
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 
 	"app/models"
@@ -14,7 +15,8 @@ func TestWorkspacePagesRenderFromDomainQueries(t *testing.T) {
 	client := newBackendClient(t)
 	userID := createUser(t, client, "pages@example.com")
 	workspaceID := createWorkspace(t, client, userID, "页面办公室")
-	user := models.User{ID: userID, Name: "Pages", Email: "pages@example.com", EmailVerified: true}
+	verifiedAt := date.Now(client.Context())
+	user := models.User{ID: userID, Name: "Pages", Email: "pages@example.com", EmailVerifiedAt: &verifiedAt}
 
 	client.ActingAs(&user).Get("/workspace").AssertRedirect("/workspace/" + workspaceID)
 	client.ActingAs(&user).
@@ -55,7 +57,8 @@ func TestOfficeFormsSubmitThroughInertia(t *testing.T) {
 	userID := createUser(t, client, "forms@example.com")
 	workspaceID := createWorkspace(t, client, userID, "表单办公室")
 	createHeadDepartment(t, client, workspaceID, "总控办公室")
-	user := models.User{ID: userID, Name: "Forms", Email: "forms@example.com", EmailVerified: true}
+	verifiedAt := date.Now(client.Context())
+	user := models.User{ID: userID, Name: "Forms", Email: "forms@example.com", EmailVerifiedAt: &verifiedAt}
 	officeURL := "/workspace/" + workspaceID
 
 	response := client.WithoutRedirects().ActingAs(&user).

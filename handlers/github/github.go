@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"go.laravel.com/cookie"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/web"
@@ -47,16 +48,10 @@ type callbackQuery struct {
 	InstallationID string `json:"installation_id"`
 }
 
-type connectionRow struct {
-	ExternalID string                  `db:"external_id"`
-	Meta       db.JSON[map[string]any] `db:"meta"`
-	Status     string                  `db:"status"`
-}
-
 func Status(r *web.Request) *web.Response {
 	workspaceID := r.PathValue("workspace")
 	userID := backendauth.UserID(r)
-	status, err := ReadStatus(r, workspaceID, userID)
+	status, err := actions.GitHubStatus(r, workspaceID, userID)
 	if err != nil {
 		if db.IsNotFound(err) {
 			return api.Error(http.StatusNotFound, "工作空间不存在。")
@@ -64,61 +59,6 @@ func Status(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	return web.JSON(map[string]any{"ok": true, "status": status})
-}
-
-func ReadStatus(ctx context.Context, workspaceID, userID string) (map[string]any, error) {
-	if !owned(ctx, workspaceID, userID) {
-		return nil, &db.NotFoundError{Table: "workspaces"}
-	}
-	app, err := actions.GitHubAppState(ctx, workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.Table("connections").
-		Select("external_id", "meta", "status").
-		WhereEq("workspace_id", workspaceID).
-		WhereEq("provider", "github").
-		Limit(1).
-		Get[connectionRow](ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !app.Configured || len(rows) == 0 {
-		return map[string]any{"configured": app.Configured, "app": app, "link": nil}, nil
-	}
-	row := rows[0]
-	var repos []string
-	repoCount := 0
-	if client, err := actions.GitHubClient(ctx, workspaceID); err == nil && row.Status == "active" {
-		if items, err := client.InstallationRepos(ctx, row.ExternalID); err == nil {
-			for _, repo := range items {
-				repos = append(repos, repo.FullName)
-			}
-			repoCount = len(repos)
-			if len(repos) > 6 {
-				repos = repos[:6]
-			}
-		} else {
-			repos = nil
-			repoCount = -1
-		}
-	}
-	var repoValue any = repos
-	var countValue any = repoCount
-	if repoCount < 0 {
-		repoValue = nil
-		countValue = nil
-	}
-	meta := row.Meta.V
-	link := map[string]any{
-		"account":   meta["account"],
-		"selection": fallback(meta["repository_selection"], "all"),
-		"manageUrl": fallback(meta["html_url"], "https://github.com/settings/installations"),
-		"status":    row.Status,
-		"repos":     repoValue,
-		"repoCount": countValue,
-	}
-	return map[string]any{"configured": app.Configured, "app": app, "link": link}, nil
 }
 
 func UpdateConfig(r *web.Request) *web.Response {
@@ -190,13 +130,11 @@ func Install(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	target := "https://github.com/apps/" + url.PathEscape(client.Slug()) + "/installations/new?state=" + url.QueryEscape(state)
-	cookie := &http.Cookie{
-		Name: installCookie, Value: state, Path: "/api/github",
-		HttpOnly: true, SameSite: http.SameSiteLaxMode,
-		Secure: strings.HasPrefix(services.From(r).SiteURL, "https://"),
-		MaxAge: 30 * 60,
-	}
-	return web.Redirect(target).WithCookie(cookie)
+	install := cookie.New(installCookie, state, 30*time.Minute)
+	install.Path = "/api/github"
+	install.SameSite = http.SameSiteLaxMode
+	install.Secure = strings.HasPrefix(services.From(r).SiteURL, "https://")
+	return web.Redirect(target).WithCookie(install)
 }
 
 func Callback(r *web.Request) *web.Response {
@@ -223,8 +161,10 @@ func Callback(r *web.Request) *web.Response {
 		return web.Text("GitHub 连接链接已过期，请从设置中重新开始。").WithStatus(http.StatusBadRequest)
 	}
 	back := func(status string) *web.Response {
+		forget := cookie.Forget(installCookie)
+		forget.Path = "/api/github"
 		return web.Redirect(state.Origin + "/workspace/" + url.PathEscape(state.Workspace) + "?settings=connectors&github=" + status).
-			WithoutCookie(installCookie)
+			WithCookie(forget)
 	}
 	if query.Error != "" {
 		return back("cancelled")
@@ -396,13 +336,6 @@ func verifyInstallState(secret, raw string, now time.Time) (installState, bool) 
 func owned(ctx context.Context, workspaceID, userID string) bool {
 	workspace, ok, err := actions.OwnedWorkspace(ctx, workspaceID, userID)
 	return err == nil && ok && workspace.OwnerID == userID
-}
-
-func fallback(value any, defaultValue string) any {
-	if value == nil || value == "" {
-		return defaultValue
-	}
-	return value
 }
 
 func respond(r *web.Request, err error) *web.Response {

@@ -37,8 +37,9 @@ func Options() laravel.Options {
 			m.Web.Append(auth.Session[models.User]{})
 
 			m.Web.Append(inertia.Middleware{
-				Share:     shareProps,
-				ErrorPage: "Error",
+				Share:          shareProps,
+				ErrorPage:      "Error",
+				EncryptHistory: true,
 			})
 		},
 		Views: resources.Views,
@@ -55,20 +56,14 @@ func Options() laravel.Options {
 		Services: laravel.BuildServices(services.New),
 		Register: registerMailers,
 		Users: []laravel.UserProvider{
-			laravel.Users[models.User](models.Users{}),
+			laravel.Users[models.User](auth.ModelUsers[models.User]{}),
 		},
 	}
 }
 
 func shareProps(r *web.Request) (inertia.Props, error) {
-	user := models.CurrentUser(r)
-	if user == nil {
-		return inertia.Props{}, nil
-	}
 	return inertia.Props{
-		"auth": map[string]any{
-			"user": map[string]any{"id": user.ID, "name": user.Name, "email": user.Email},
-		},
+		"auth.user": models.CurrentUser(r),
 	}, nil
 }
 

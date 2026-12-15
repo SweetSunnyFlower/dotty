@@ -11,13 +11,7 @@ import (
 	"go.laravel.com/model"
 	"go.laravel.com/web"
 
-	"app/handlers/apps"
-	"app/handlers/channels"
-	"app/handlers/chat"
-	"app/handlers/github"
-	"app/handlers/office"
-	"app/handlers/settings"
-	"app/handlers/tasks"
+	"app/actions"
 	"app/models"
 )
 
@@ -32,7 +26,7 @@ func WorkspaceIndex(r *web.Request) *web.Response {
 	if user == nil {
 		return web.Redirect("/login")
 	}
-	workspaces, err := office.ListWorkspaces(r, user.ID)
+	workspaces, err := actions.ListWorkspaces(r, user.ID)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -56,7 +50,7 @@ func NewWorkspace(r *web.Request) *web.Response {
 	if user == nil {
 		return web.Redirect("/login")
 	}
-	workspaces, err := office.ListWorkspaces(r, user.ID)
+	workspaces, err := actions.ListWorkspaces(r, user.ID)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -79,7 +73,7 @@ func Office(r *web.Request) *web.Response {
 		return web.Redirect("/login")
 	}
 	workspaceID := r.PathValue("workspace")
-	snapshot, found, err := office.SnapshotFor(r, user.ID, workspaceID)
+	snapshot, found, err := actions.SnapshotFor(r, user.ID, workspaceID)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -93,14 +87,14 @@ func Office(r *web.Request) *web.Response {
 	props := inertia.Props{
 		"snapshot": snapshot,
 	}
-	connectedApps, err := apps.List(r, workspaceID)
+	connectedApps, err := actions.ConnectedApps(r, workspaceID)
 	if err != nil {
 		return web.Fail(err)
 	}
 	props["connectedApps"] = connectedApps
 
 	if query.Task != "" {
-		detail, err := tasks.LoadDetail(r, query.Task)
+		detail, err := actions.TaskDetail(r, query.Task)
 		if err == nil {
 			props["taskDetail"] = detail
 		} else if db.IsNotFound(err) || isDenied(err) {
@@ -116,7 +110,7 @@ func Office(r *web.Request) *web.Response {
 				return web.Fail(err)
 			}
 		} else if bot.WorkspaceID == workspaceID {
-			messages, err := chat.LoadThread(r, query.Bot)
+			messages, err := actions.ChatThread(r, query.Bot)
 			if err != nil {
 				return web.Fail(err)
 			}
@@ -124,15 +118,15 @@ func Office(r *web.Request) *web.Response {
 		}
 	}
 	if query.Settings != "" {
-		workspaceSettings, err := settings.Read(r, workspaceID)
+		workspaceSettings, err := actions.ReadWorkspaceSettings(r, workspaceID)
 		if err != nil {
 			return web.Fail(err)
 		}
-		channelStatus, err := channels.ReadStatus(r, workspaceID, user.ID)
+		channelStatus, err := actions.ChannelStatus(r, workspaceID, user.ID)
 		if err != nil {
 			return web.Fail(err)
 		}
-		githubStatus, err := github.ReadStatus(r, workspaceID, user.ID)
+		githubStatus, err := actions.GitHubStatus(r, workspaceID, user.ID)
 		if err != nil {
 			return web.Fail(err)
 		}

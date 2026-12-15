@@ -5,10 +5,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/model"
 	"go.laravel.com/numeric"
@@ -22,25 +20,6 @@ import (
 	"app/support/api"
 	"app/support/backendauth"
 )
-
-const perRunCapCents = 200
-
-type Settings struct {
-	Name                  string `json:"name"`
-	Icon                  string `json:"icon"`
-	DailySpendCapCents    int    `json:"dailySpendCapCents"`
-	DailyEngineeringCents int    `json:"dailyEngineeringCapCents"`
-	PerRunCapCents        int    `json:"perRunCapCents"`
-	DailyTaskCap          int    `json:"dailyTaskCap"`
-	TimeZone              string `json:"timezone"`
-	Today                 Usage  `json:"today"`
-}
-
-type Usage struct {
-	SpentCents       float64 `json:"spentCents"`
-	EngineeringCents float64 `json:"engineeringCents"`
-	Tasks            int     `json:"tasks"`
-}
 
 type UpdateInput struct {
 	Name                string          `json:"name"`
@@ -58,7 +37,7 @@ func (f *UpdateInput) Rules() validation.Rules {
 		rule.Field(&f.DailySpendCap, rule.Required, rule.Min(0), rule.Max(1000)).Label("费用上限"),
 		rule.Field(&f.DailyEngineeringCap, rule.Required, rule.Min(0), rule.Max(1000)).Label("工程上限"),
 		rule.Field(&f.DailyTaskCap, rule.Integer, rule.Between(0, 1000)).Label("任务上限"),
-		rule.Field(&f.TimeZone, rule.Required, rule.Max(64)).Label("时区"),
+		rule.Field(&f.TimeZone, rule.Required, rule.Timezone, rule.Max(64)).Label("时区"),
 	)
 }
 
@@ -72,7 +51,7 @@ func (f *deleteInput) Rules() validation.Rules {
 
 func Show(r *web.Request) *web.Response {
 	workspaceID := r.PathValue("workspace")
-	settings, err := Read(r, workspaceID)
+	settings, err := actions.ReadWorkspaceSettings(r, workspaceID)
 	if err != nil {
 		if db.IsNotFound(err) {
 			return api.RequestError(r, http.StatusNotFound, "工作空间不存在。", "")
@@ -80,34 +59,6 @@ func Show(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	return web.JSON(map[string]any{"ok": true, "settings": settings})
-}
-
-func Read(ctx context.Context, workspaceID string) (Settings, error) {
-	workspace, err := actions.WorkspaceByID(ctx, workspaceID)
-	if err != nil {
-		return Settings{}, err
-	}
-	if err := auth.Authorize(ctx, policies.ViewWorkspace(workspace)); err != nil {
-		return Settings{}, err
-	}
-	usage, err := actions.DailyUsageForWorkspace(ctx, workspaceID, date.Now(ctx))
-	if err != nil {
-		return Settings{}, err
-	}
-	return Settings{
-		Name:                  workspace.Name,
-		Icon:                  workspace.Icon,
-		DailySpendCapCents:    workspace.DailySpendCapCents,
-		DailyEngineeringCents: workspace.DailyEngineeringCapCents,
-		PerRunCapCents:        perRunCapCents,
-		DailyTaskCap:          workspace.DailyTaskCap,
-		TimeZone:              usage.TimeZone,
-		Today: Usage{
-			SpentCents:       usage.SpentCents,
-			EngineeringCents: usage.EngineeringCents,
-			Tasks:            usage.Tasks,
-		},
-	}, nil
 }
 
 func Update(r *web.Request) *web.Response {
@@ -118,10 +69,6 @@ func Update(r *web.Request) *web.Response {
 	input.Name = strings.TrimSpace(input.Name)
 	input.Icon = strings.TrimSpace(input.Icon)
 	input.TimeZone = strings.TrimSpace(input.TimeZone)
-	if _, err := time.LoadLocation(input.TimeZone); err != nil {
-		return api.RequestError(r, http.StatusUnprocessableEntity, "请从列表中选择有效时区", "timezone")
-	}
-
 	workspaceID := r.PathValue("workspace")
 	workspace, err := actions.WorkspaceByID(r, workspaceID)
 	if err != nil {
@@ -143,10 +90,11 @@ func Update(r *web.Request) *web.Response {
 		}); err != nil {
 			return err
 		}
-		_, err = db.Table("profiles").Upsert(ctx, []db.Values{{
-			"user_id": backendauth.UserID(ctx), "timezone": input.TimeZone,
-		}}, []string{"user_id"}, []string{"timezone"})
-		return err
+		user, err := model.Find[models.User](ctx, backendauth.UserID(ctx))
+		if err != nil {
+			return err
+		}
+		return model.Update(ctx, &user, db.Values{"timezone": input.TimeZone})
 	})
 	if err != nil {
 		return web.Fail(err)
@@ -179,37 +127,8 @@ func Destroy(r *web.Request) *web.Response {
 	if strings.TrimSpace(input.ConfirmName) != workspace.Name {
 		return api.RequestError(r, http.StatusUnprocessableEntity, "请准确输入工作空间名称后再删除。", "confirmName")
 	}
-	err = db.Transaction(r, func(ctx context.Context) error {
-		// Bots and departments are removed by the workspaces cascade after rows that
-		// reference them are gone; deleting the Head bot manually would trip its guard.
-		deletes := []func() error{
-			func() error { return deleteWorkspaceRows[models.CodeRun](ctx, workspaceID) },
-			func() error { return deleteWorkspaceRows[models.InboxItem](ctx, workspaceID) },
-			func() error { return deleteWorkspaceRows[models.Activity](ctx, workspaceID) },
-			func() error { return deleteWorkspaceRows[models.Run](ctx, workspaceID) },
-			func() error { return deleteWorkspaceRows[models.Message](ctx, workspaceID) },
-			func() error { return deleteWorkspaceRows[models.BotNote](ctx, workspaceID) },
-			func() error { return deleteWorkspaceRows[models.Watch](ctx, workspaceID) },
-			func() error { return deleteWorkspaceRows[models.Routine](ctx, workspaceID) },
-			func() error { return deleteWorkspaceRows[models.Task](ctx, workspaceID) },
-		}
-		for _, deleteRows := range deletes {
-			if err := deleteRows(); err != nil {
-				return err
-			}
-		}
-		if err := model.Delete(ctx, workspace); err != nil {
-			return err
-		}
-		return nil
-	})
-	if err != nil {
+	if err := model.Delete(r, workspace); err != nil {
 		return web.Fail(err)
 	}
 	return api.RequestSuccess(r, map[string]any{"ok": true}, "", "/workspace")
-}
-
-func deleteWorkspaceRows[T any](ctx context.Context, workspaceID string) error {
-	_, err := model.Query[T]().WhereEq("workspace_id", workspaceID).Delete(ctx)
-	return err
 }

@@ -1,8 +1,6 @@
 package channels
 
 import (
-	"context"
-
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
@@ -27,20 +25,11 @@ func (f *saveInput) Rules() validation.Rules {
 }
 
 func Index(r *web.Request) *web.Response {
-	status, err := ReadStatus(r, r.PathValue("workspace"), backendauth.UserID(r))
+	status, err := actions.ChannelStatus(r, r.PathValue("workspace"), backendauth.UserID(r))
 	if err != nil {
 		return respond(r, err)
 	}
 	return web.JSON(map[string]any{"ok": true, "status": status})
-}
-
-func ReadStatus(ctx context.Context, workspaceID, userID string) (map[string]any, error) {
-	result, err := actions.ChannelStatus(ctx, workspaceID, userID)
-	if err != nil {
-		return nil, err
-	}
-	status, _ := result["status"].(map[string]any)
-	return status, nil
 }
 
 func Update(r *web.Request) *web.Response {
@@ -57,12 +46,7 @@ func Update(r *web.Request) *web.Response {
 	return respond(r, err)
 }
 
-func Test(r *web.Request) *web.Response {
-	err := actions.TestChannel(r, r.PathValue("workspace"), backendauth.UserID(r), r.PathValue("provider"))
-	return respond(r, err)
-}
-
-func Unlink(r *web.Request) *web.Response {
+func Destroy(r *web.Request) *web.Response {
 	err := actions.UnlinkChannel(r, r.PathValue("workspace"), backendauth.UserID(r), r.PathValue("provider"))
 	if err == nil {
 		actions.BroadcastWorkspaceChange(r, r.PathValue("workspace"), "channels", "deleted", nil, nil)

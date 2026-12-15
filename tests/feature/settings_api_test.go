@@ -1,12 +1,13 @@
 package feature_test
 
 import (
-	"context"
 	"net/http"
 	"testing"
 	"time"
 
 	"go.laravel.com/db"
+
+	"app/actions"
 )
 
 func TestWorkspaceSettingsReadUpdateAndDelete(t *testing.T) {
@@ -18,7 +19,7 @@ func TestWorkspaceSettingsReadUpdateAndDelete(t *testing.T) {
 	taskID := createTask(t, client, workspaceID, botID, "测试任务", "doing", "")
 
 	if _, err := db.Exec(client.Context(),
-		`insert into ai_usage (
+		`insert into ai_usages (
 		   workspace_id, kind, reference_id, idempotency_key, model,
 		   input_tokens, output_tokens, cost_cents, created_at
 		 ) values
@@ -59,7 +60,7 @@ func TestWorkspaceSettingsReadUpdateAndDelete(t *testing.T) {
 		t.Fatalf("workspace was not updated: %q %d %d %d", name, spendCap, engineeringCap, taskCap)
 	}
 	timeZone, err := db.SelectOne[string](client.Context(),
-		`select timezone from profiles where user_id = cast(? as uuid)`,
+		`select timezone from users where id = cast(? as uuid)`,
 		userID,
 	)
 	if err != nil || timeZone != "Asia/Shanghai" {
@@ -107,8 +108,7 @@ func TestDailyUsageResetsAtUserLocalMidnight(t *testing.T) {
 	userID := createUser(t, client, "timezone@example.com")
 	workspaceID := createWorkspace(t, client, userID, "时区办公室")
 	if _, err := db.Exec(client.Context(),
-		`insert into profiles (user_id, timezone) values (cast(? as uuid), 'Asia/Shanghai')
-		 on conflict (user_id) do update set timezone = excluded.timezone`,
+		`update users set timezone = 'Asia/Shanghai' where id = cast(? as uuid)`,
 		userID,
 	); err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestDailyUsageResetsAtUserLocalMidnight(t *testing.T) {
 	beforeMidnight := time.Date(2026, 12, 14, 15, 59, 0, 0, time.UTC)
 	afterMidnight := time.Date(2026, 12, 14, 16, 1, 0, 0, time.UTC)
 	if _, err := db.Exec(client.Context(),
-		`insert into ai_usage (
+		`insert into ai_usages (
 		   workspace_id, kind, reference_id, idempotency_key, model, input_tokens, output_tokens, cost_cents, created_at
 		 ) values
 		   (cast(? as uuid), 'chat', 'old', 'tz-old', 'deepseek-chat', 1, 1, 300, ?),
@@ -146,16 +146,8 @@ func TestDailyUsageResetsAtUserLocalMidnight(t *testing.T) {
 func TestWorkspaceDeletionCascadesStarterBuilding(t *testing.T) {
 	client := newBackendClient(t)
 	userID := createUser(t, client, "starter-delete@example.com")
-	var workspaceID string
-	if err := db.Transaction(client.Context(), func(ctx context.Context) error {
-		if _, err := db.Exec(ctx, `select set_config('app.user_id', ?, true)`, userID); err != nil {
-			return err
-		}
-		id, err := db.SelectOne[string](ctx,
-			`select public.create_workspace(p_name => ?, p_icon => '🚀')::text`, "带总控的办公室")
-		workspaceID = id
-		return err
-	}); err != nil {
+	workspaceID, err := actions.CreateWorkspace(client.Context(), userID, "带总控的办公室", "🚀", "UTC")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if count, err := db.SelectOne[int](client.Context(),

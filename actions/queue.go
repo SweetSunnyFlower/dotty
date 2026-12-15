@@ -26,13 +26,70 @@ func EnqueueBotRun(ctx context.Context, task TaskRef) (string, error) {
 	if _, err := uuid.Parse(task.ID); err != nil {
 		return "", fmt.Errorf("任务 ID 无效")
 	}
-	jobID, err := queue.Dispatch(ctx, RunBotTask{TaskID: task.ID})
-	return string(jobID), err
+	active, err := activeRunForTask(ctx, task.ID)
+	if err != nil {
+		return "", err
+	}
+	if active != nil {
+		if active.Status == "queued" && active.JobID != nil && *active.JobID != "" {
+			return *active.JobID, nil
+		}
+		return "", fmt.Errorf("任务已经在处理中或等待处理")
+	}
+
+	var jobID, runID string
+	err = db.Transaction(ctx, func(txCtx context.Context) error {
+		var botID *string
+		if task.AssigneeBotID != "" {
+			value := task.AssigneeBotID
+			botID = &value
+		}
+		run := models.Run{
+			WorkspaceID: task.WorkspaceID, TaskID: &task.ID, BotID: botID, Status: "queued",
+		}
+		if err := model.Create(txCtx, &run); err != nil {
+			return err
+		}
+		runID = run.ID
+		dispatched, err := queue.Dispatch(txCtx, RunBotTask{TaskID: task.ID})
+		if err != nil {
+			return err
+		}
+		jobID = string(dispatched)
+		_, err = model.Query[models.Run]().WhereEq("id", run.ID).Update(txCtx, db.Values{"job_id": jobID})
+		return err
+	})
+	if err != nil && runID != "" {
+		_, _ = model.Query[models.Run]().
+			WhereEq("id", runID).
+			WhereEq("status", "queued").
+			Update(context.WithoutCancel(ctx), db.Values{
+				"status": "failed", "ended_at": date.Now(ctx), "error": "无法加入后台队列",
+			})
+		return "", err
+	}
+	return jobID, nil
 }
 
 func EnqueueBotResume(ctx context.Context, task TaskRef, itemID string) (string, error) {
 	jobID, err := queue.Dispatch(ctx, RunBotTask{TaskID: task.ID, ResumeItemID: itemID})
 	return string(jobID), err
+}
+
+func activeRunForTask(ctx context.Context, taskID string) (*models.Run, error) {
+	runs, err := model.Query[models.Run]().
+		WhereEq("task_id", taskID).
+		WhereIn("status", []string{"queued", "running", "waiting"}).
+		Latest("created_at").
+		Limit(1).
+		Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(runs) == 0 {
+		return nil, nil
+	}
+	return &runs[0], nil
 }
 
 type RoutineRef struct {
@@ -142,6 +199,13 @@ func NextRoutineTime(expression, timeZone string, after time.Time) (*time.Time, 
 	return &next, nil
 }
 
+func RoutineNextRun(ctx context.Context, enabled bool, expression, timeZone string) (*time.Time, error) {
+	if !enabled {
+		return nil, nil
+	}
+	return NextRoutineTime(expression, timeZone, date.Now(ctx))
+}
+
 func RetryTask(ctx context.Context, taskID string) (bool, error) {
 	if _, err := uuid.Parse(taskID); err != nil {
 		return false, &db.NotFoundError{Table: "tasks"}
@@ -160,38 +224,12 @@ func RetryTask(ctx context.Context, taskID string) (bool, error) {
 		return false, fmt.Errorf("请先为任务指定一个 Bot。")
 	}
 
-	active, err := model.Query[models.Run]().
-		WhereEq("task_id", task.ID).
-		WhereIn("status", []string{"queued", "running", "waiting"}).
-		Get(ctx)
+	active, err := activeRunForTask(ctx, task.ID)
 	if err != nil {
 		return false, err
 	}
-	for _, run := range active {
-		if run.JobID != nil {
-			jobs, err := db.Table("jobs").
-				WhereRaw("payload::jsonb->>'id' = ?", *run.JobID).
-				WhereNotNull("reserved_at").
-				WhereRaw("reserved_at > now() - interval '60 seconds'").
-				Count(ctx)
-			if err == nil && jobs > 0 {
-				return false, fmt.Errorf("这个任务仍在处理中，请稍等。")
-			}
-		}
-		_, _ = model.Query[models.Run]().
-			WhereEq("id", run.ID).
-			WhereIn("status", []string{"queued", "running", "waiting"}).
-			Update(ctx, db.Values{"status": "failed", "ended_at": date.Now(ctx), "error": "Worker 意外停止，任务可以重试。"})
-	}
-	queued, err := db.Table("jobs").
-		WhereRaw("payload::jsonb->>'job' = 'agents.run'").
-		WhereRaw("payload::jsonb->'data'->>'taskId' = ?", task.ID).
-		Count(ctx)
-	if err != nil {
-		return false, err
-	}
-	if queued > 0 {
-		return false, fmt.Errorf("任务已经在队列中，请稍候。")
+	if active != nil {
+		return false, fmt.Errorf("任务已经在队列中或正在处理中，请稍候。")
 	}
 	if err := model.Update(ctx, &task, db.Values{"status": "backlog", "result": nil}); err != nil {
 		return false, err

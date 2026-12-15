@@ -28,10 +28,13 @@ func TestRetryTaskEnqueuesFrameworkJob(t *testing.T) {
 		t.Fatalf("task status=%q err=%v", status, err)
 	}
 	job, err := db.SelectOne[struct {
+		ID     string `db:"id"`
 		Name   string `db:"name"`
 		TaskID string `db:"task_id"`
 	}](client.Context(),
-		`select payload::jsonb->>'job' as name, payload::jsonb->'data'->>'taskId' as task_id
+		`select payload::jsonb->>'id' as id,
+		        payload::jsonb->>'job' as name,
+		        payload::jsonb->'data'->>'taskId' as task_id
 		 from jobs
 		 where payload::jsonb->>'job' = 'agents.run'
 		   and payload::jsonb->'data'->>'taskId' = ?
@@ -43,6 +46,14 @@ func TestRetryTaskEnqueuesFrameworkJob(t *testing.T) {
 	}
 	if job.Name != "agents.run" || job.TaskID != taskID {
 		t.Fatalf("queued job = %#v", job)
+	}
+	run, err := db.SelectOne[struct {
+		Status string  `db:"status"`
+		JobID  *string `db:"job_id"`
+	}](client.Context(),
+		`select status::text, job_id from runs where task_id = cast(? as uuid)`, taskID)
+	if err != nil || run.Status != "queued" || run.JobID == nil || *run.JobID != job.ID {
+		t.Fatalf("queued run = %#v, err = %v", run, err)
 	}
 }
 
@@ -90,6 +101,11 @@ func TestRunRoutineNowCreatesTaskAndQueuesWorkerJob(t *testing.T) {
 	)
 	if err != nil || count != 1 {
 		t.Fatalf("queued jobs=%d err=%v", count, err)
+	}
+	runCount, err := db.SelectOne[int](client.Context(),
+		`select count(*)::int from runs where task_id = cast(? as uuid) and status = 'queued'`, taskID)
+	if err != nil || runCount != 1 {
+		t.Fatalf("queued runs=%d err=%v", runCount, err)
 	}
 }
 
