@@ -7,6 +7,7 @@ import { OfficeOverlay } from './office-overlay';
 import { AskHead } from '@/components/chat/ask-head';
 import { useOffice, VISIBLE_FLOORS } from './office-provider';
 import { LoadingLabel, Skeleton } from '@/components/ui/skeleton';
+import { WeatherLayer } from './weather-layer';
 
 // three.js needs the browser: load the canvas on the client only.
 const OfficeCanvas = lazy(() => import('./scene/office-canvas'));
@@ -35,7 +36,7 @@ function detectWebGL() {
 export function OfficeStage() {
     // null on the server, then the real answer on the client.
     const webgl = useSyncExternalStore(noopSubscribe, detectWebGL, () => null);
-    const { maxElevator } = useOffice();
+    const { maxElevator, activeSeason } = useOffice();
     const riding = maxElevator > 0;
 
     return (
@@ -52,6 +53,7 @@ export function OfficeStage() {
             ) : (
                 <StageLoading />
             )}
+            <WeatherLayer season={activeSeason} />
             <ViewControls />
             {riding && <ElevatorEdges />}
         </div>

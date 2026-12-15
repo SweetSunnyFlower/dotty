@@ -7,6 +7,7 @@ import { CameraControls, CameraControlsImpl, ContactShadows, OrthographicCamera 
 import { Matrix4, Vector3, type OrthographicCamera as OrthoCam } from 'three';
 import { useTheme } from '@/components/theme-provider';
 import { floorColors } from '@/lib/office/floors';
+import type { Season } from '@/lib/office/seasons';
 import { anyMoving, applyMotion, setMotionWake } from '../motion';
 import { useOffice, VISIBLE_FLOORS } from '../office-provider';
 import {
@@ -195,6 +196,7 @@ class CanvasBoundary extends Component<{ children: ReactNode; onError: () => voi
 /** Daylight, or a softer moonlit dusk where the glass offices glow (dark mode). */
 function Lights() {
     const dusk = useTheme().resolvedTheme === 'dark';
+    const { activeSeason } = useOffice();
     return dusk ? (
         <>
             <hemisphereLight args={['#c9d4ff', '#2c3f26', 0.9]} />
@@ -202,16 +204,30 @@ function Lights() {
             <directionalLight position={[8, 6, -4]} intensity={0.45} color="#ffd9a0" />
         </>
     ) : (
+        <DayLights season={activeSeason} />
+    );
+}
+
+const DAY_LIGHTS: Record<Season, { sky: string; ground: string; key: string; fill: string }> = {
+    spring: { sky: '#fffdf5', ground: '#b8d2a9', key: '#fffdf2', fill: '#e7f0ff' },
+    summer: { sky: '#fffaf0', ground: '#b9cf9a', key: '#ffffff', fill: '#ffe9cc' },
+    autumn: { sky: '#fff5df', ground: '#c89d65', key: '#ffe5b7', fill: '#ffd2a0' },
+    winter: { sky: '#f1f8ff', ground: '#b8d0d9', key: '#f5faff', fill: '#d3e7ff' },
+};
+
+function DayLights({ season }: { season: Season }) {
+    const light = DAY_LIGHTS[season];
+    return (
         <>
-            <hemisphereLight args={['#fffaf0', '#b9cf9a', 1.6]} />
-            <directionalLight position={[-6, 14, 9]} intensity={1.5} />
-            <directionalLight position={[8, 6, -4]} intensity={0.35} />
+            <hemisphereLight args={[light.sky, light.ground, 1.6]} />
+            <directionalLight position={[-6, 14, 9]} intensity={1.5} color={light.key} />
+            <directionalLight position={[8, 6, -4]} intensity={0.35} color={light.fill} />
         </>
     );
 }
 
 function Building() {
-    const { floors, botsByFloor, departmentById, focusedFloorId, elevator } = useOffice();
+    const { floors, botsByFloor, departmentById, focusedFloorId, elevator, activeSeason } = useOffice();
     const dusk = useTheme().resolvedTheme === 'dark';
     const departments = useMemo(() => [...departmentById.values()], [departmentById]);
     const n = floors.length;
@@ -219,7 +235,7 @@ function Building() {
 
     return (
         <group>
-            <Garden groundY={groundY} dusk={dusk} />
+            <Garden groundY={groundY} dusk={dusk} season={activeSeason} />
             {floors.map((dept, i) => {
                 // Elevator window: floors above it aren't drawn at all (they appear as you ride up).
                 // Floors below stay so the building still stands on the garden — full detail for the
@@ -250,7 +266,17 @@ function Building() {
                 blur={2.6}
                 far={FLOOR_GAP}
                 frames={1}
-                color={dusk ? '#0d1a0a' : '#2f4d1c'}
+                color={
+                    dusk
+                        ? '#0d1a0a'
+                        : activeSeason === 'winter'
+                          ? '#415863'
+                          : activeSeason === 'autumn'
+                            ? '#67481d'
+                            : activeSeason === 'spring'
+                              ? '#3d6438'
+                              : '#2f4d1c'
+                }
             />
         </group>
     );

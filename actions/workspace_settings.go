@@ -12,6 +12,7 @@ import (
 type WorkspaceSettings struct {
 	Name                  string    `json:"name"`
 	Icon                  string    `json:"icon"`
+	Season                string    `json:"season"`
 	DailySpendCapCents    int       `json:"dailySpendCapCents"`
 	DailyEngineeringCents int       `json:"dailyEngineeringCapCents"`
 	PerRunCapCents        int       `json:"perRunCapCents"`
@@ -41,6 +42,7 @@ func ReadWorkspaceSettings(ctx context.Context, workspaceID string) (WorkspaceSe
 	return WorkspaceSettings{
 		Name:                  workspace.Name,
 		Icon:                  workspace.Icon,
+		Season:                seasonOrDefault(workspace.Season),
 		DailySpendCapCents:    workspace.DailySpendCapCents,
 		DailyEngineeringCents: workspace.DailyEngineeringCapCents,
 		PerRunCapCents:        perRunCapCents,
@@ -52,4 +54,13 @@ func ReadWorkspaceSettings(ctx context.Context, workspaceID string) (WorkspaceSe
 			Tasks:            usage.Tasks,
 		},
 	}, nil
+}
+
+func seasonOrDefault(season string) string {
+	switch season {
+	case "spring", "summer", "autumn", "winter":
+		return season
+	default:
+		return "summer"
+	}
 }

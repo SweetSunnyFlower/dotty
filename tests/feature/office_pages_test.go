@@ -31,6 +31,7 @@ func TestWorkspacePagesRenderFromDomainQueries(t *testing.T) {
 		AssertInertia("Office").
 		AssertProp("snapshot.workspace.id", workspaceID).
 		AssertProp("snapshot.workspace.name", "页面办公室").
+		AssertProp("snapshot.workspace.season", "summer").
 		AssertProp("auth.user.email", "pages@example.com")
 
 	client.ActingAs(&user).
@@ -38,6 +39,7 @@ func TestWorkspacePagesRenderFromDomainQueries(t *testing.T) {
 		AssertOK().
 		AssertInertia("Office").
 		AssertProp("workspaceSettings.name", "页面办公室").
+		AssertProp("workspaceSettings.season", "summer").
 		AssertProp("channels.stateReady", true)
 
 	departmentID := createDepartment(t, client, workspaceID, "研究部", 1)
@@ -87,6 +89,7 @@ func TestOfficeFormsSubmitThroughInertia(t *testing.T) {
 		Patch(officeURL+"/settings", url.Values{
 			"name":                {"表单办公室"},
 			"icon":                {"🏢"},
+			"season":              {"autumn"},
 			"dailySpendCap":       {"12.50"},
 			"dailyEngineeringCap": {"20.00"},
 			"dailyTaskCap":        {"80"},
@@ -94,13 +97,14 @@ func TestOfficeFormsSubmitThroughInertia(t *testing.T) {
 		}).
 		AssertRedirect(officeURL + "?settings=workspace")
 	var spendCap, engineeringCap int
+	var season string
 	if err := db.From(client.Context()).QueryRowContext(client.Context(),
-		`select daily_spend_cap_cents, daily_engineering_cap_cents
+		`select season, daily_spend_cap_cents, daily_engineering_cap_cents
 		 from workspaces where id = cast($1 as uuid)`, workspaceID,
-	).Scan(&spendCap, &engineeringCap); err != nil {
+	).Scan(&season, &spendCap, &engineeringCap); err != nil {
 		t.Fatal(err)
 	}
-	if spendCap != 1250 || engineeringCap != 2000 {
-		t.Fatalf("decimal settings = %d/%d", spendCap, engineeringCap)
+	if season != "autumn" || spendCap != 1250 || engineeringCap != 2000 {
+		t.Fatalf("workspace form settings = %q %d/%d", season, spendCap, engineeringCap)
 	}
 }

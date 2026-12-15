@@ -32,6 +32,7 @@ type Workspace struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Icon        string `json:"icon"`
+	Season      string `json:"season"`
 	OwnerHandle string `json:"ownerHandle"`
 }
 
@@ -254,6 +255,7 @@ func ListWorkspaces(ctx context.Context, userID string) ([]Workspace, error) {
 			ID:          row.ID,
 			Name:        row.Name,
 			Icon:        row.Icon,
+			Season:      seasonOrDefault(row.Season),
 			OwnerHandle: handle,
 		})
 	}

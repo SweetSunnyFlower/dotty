@@ -16,6 +16,7 @@ import { router } from '@inertiajs/react';
 import type { Vector3 } from 'three';
 import { useOfficeLife, type BotBubble } from './use-office-life';
 import { floorsTopDown } from '@/lib/office/floors';
+import { normalizeSeason, type Season } from '@/lib/office/seasons';
 import type { Bot, Department, InboxItem, OfficeSnapshot } from '@/lib/office/types';
 
 export type DrawerTab = 'chat' | 'activity' | 'routines' | 'setup';
@@ -90,6 +91,10 @@ interface OfficeState {
     openSettings: (tab?: SettingsTab) => void;
     closeSettings: () => void;
 
+    /** The saved workspace season, with an unsaved settings preview applied while choosing. */
+    activeSeason: Season;
+    setSeasonPreview: (season: Season | null) => void;
+
     /** Live speech bubbles over bots, keyed by bot id. */
     bubbles: Record<string, BotBubble>;
     /** Open a bot's chat scrolled to (and highlighting) a task's report. */
@@ -160,6 +165,7 @@ export function OfficeProvider({
     }, [liveData]);
     const [editor, openEditor] = useState<Editor>(null);
     const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+    const [seasonPreview, setSeasonPreview] = useState<Season | null>(null);
     const openSettings = useCallback((tab: SettingsTab = 'workspace') => {
         setSettingsTab(tab);
         const requested = tab === 'connectors' ? 'github' : tab;
@@ -173,6 +179,7 @@ export function OfficeProvider({
     }, []);
     const closeSettings = useCallback(() => {
         setSettingsTab(null);
+        setSeasonPreview(null);
         const query = new URLSearchParams(window.location.search);
         query.delete('settings');
         const search = query.toString();
@@ -183,6 +190,7 @@ export function OfficeProvider({
         );
     }, []);
     const [pendingAsk, setPendingAsk] = useState<OfficeState['pendingAsk']>(null);
+    useEffect(() => setSeasonPreview(null), [workspaceId]);
     // Open at the top of the building (the Head office), not the lobby.
     const [elevator, setElevator] = useState(() => Math.max(0, snapshot.departments.length - VISIBLE_FLOORS));
     const [lobbyNonce, setLobbyNonce] = useState(0);
@@ -372,10 +380,14 @@ export function OfficeProvider({
         revealSection,
     });
 
+    const activeSeason = seasonPreview ?? normalizeSeason(snapshot.workspace.season);
+
     const value: OfficeState = {
         settingsTab,
         openSettings,
         closeSettings,
+        activeSeason,
+        setSeasonPreview,
         bubbles,
         openReply,
         focusMessage,

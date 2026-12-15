@@ -24,6 +24,11 @@ func TestCreateWorkspaceBuildsStarterOffice(t *testing.T) {
 		}).
 		AssertOK().
 		JSON[map[string]any]()["id"].(string)
+	season, err := db.SelectOne[string](client.Context(),
+		`select season from workspaces where id = cast(? as uuid)`, workspaceID)
+	if err != nil || season != "summer" {
+		t.Fatalf("starter season = %q, err=%v", season, err)
+	}
 
 	departments, err := db.SelectOne[int](client.Context(),
 		`select count(*)::int from departments where workspace_id = cast(? as uuid)`,

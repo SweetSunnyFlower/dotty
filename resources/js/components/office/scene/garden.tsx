@@ -9,21 +9,84 @@ import {
     MeshBasicMaterial,
     MeshStandardMaterial,
 } from 'three';
+import type { Season } from '@/lib/office/seasons';
 import { FLOOR_D, FLOOR_W } from './constants';
 
-// The green garden from dotty-home.jpg: an unlit lawn that matches the page's CSS green
-// exactly, sandy paths, and low-poly trees. Geometry and materials are shared by every tree.
+// Each season's day palette matches its CSS --lawn value so the WebGL garden blends into the page.
+type Palette = { lawn: string; patch: string; path: string; leaf: string; leafDark: string; trunk: string };
 
-// Day matches --lawn in globals.css; dusk matches the .dark --lawn.
-const PALETTE = {
-    day: { lawn: '#8cc15d', patch: '#84b956', path: '#efd5a4', leaf: '#5fa046', leafDark: '#4e8c3b', trunk: '#8a5a3b' },
-    dusk: {
-        lawn: '#35592b',
-        patch: '#30522a',
-        path: '#6f6450',
-        leaf: '#2f5a28',
-        leafDark: '#264b21',
-        trunk: '#4d3424',
+const PALETTES: Record<Season, { day: Palette; dusk: Palette }> = {
+    spring: {
+        day: {
+            lawn: '#c3dfb1',
+            patch: '#b4d4a2',
+            path: '#e9dfc2',
+            leaf: '#7eb56f',
+            leafDark: '#659c5d',
+            trunk: '#856448',
+        },
+        dusk: {
+            lawn: '#486247',
+            patch: '#3e573f',
+            path: '#766f60',
+            leaf: '#6f9969',
+            leafDark: '#597f58',
+            trunk: '#503a2c',
+        },
+    },
+    summer: {
+        day: {
+            lawn: '#8cc15d',
+            patch: '#84b956',
+            path: '#efd5a4',
+            leaf: '#5fa046',
+            leafDark: '#4e8c3b',
+            trunk: '#8a5a3b',
+        },
+        dusk: {
+            lawn: '#35592b',
+            patch: '#30522a',
+            path: '#6f6450',
+            leaf: '#2f5a28',
+            leafDark: '#264b21',
+            trunk: '#4d3424',
+        },
+    },
+    autumn: {
+        day: {
+            lawn: '#d4ae59',
+            patch: '#c59d4c',
+            path: '#f0d9a7',
+            leaf: '#d17a34',
+            leafDark: '#b45c2c',
+            trunk: '#795035',
+        },
+        dusk: {
+            lawn: '#675027',
+            patch: '#5b4522',
+            path: '#766552',
+            leaf: '#9a632e',
+            leafDark: '#7f4a29',
+            trunk: '#4e3324',
+        },
+    },
+    winter: {
+        day: {
+            lawn: '#c7dbe2',
+            patch: '#bad0d8',
+            path: '#eef3f4',
+            leaf: '#7e9b91',
+            leafDark: '#66867e',
+            trunk: '#6e5a50',
+        },
+        dusk: {
+            lawn: '#344b55',
+            patch: '#2e444d',
+            path: '#75838a',
+            leaf: '#587874',
+            leafDark: '#456760',
+            trunk: '#40342f',
+        },
     },
 };
 
@@ -52,8 +115,17 @@ const PATCHES: Array<[number, number, number]> = [
     [-15, -4, 2.8],
 ];
 
-export function Garden({ groundY, dusk = false }: { groundY: number; dusk?: boolean }) {
-    const c = dusk ? PALETTE.dusk : PALETTE.day;
+export function Garden({
+    groundY,
+    dusk = false,
+    season = 'summer',
+}: {
+    groundY: number;
+    dusk?: boolean;
+    season?: Season;
+}) {
+    const c = PALETTES[season][dusk ? 'dusk' : 'day'];
+    const snowy = season === 'winter';
     const r = useMemo(
         () => ({
             lawn: new MeshBasicMaterial({ color: c.lawn }),
@@ -62,13 +134,16 @@ export function Garden({ groundY, dusk = false }: { groundY: number; dusk?: bool
             trunk: new MeshStandardMaterial({ color: c.trunk, roughness: 0.9 }),
             leaf: new MeshStandardMaterial({ color: c.leaf, roughness: 0.85, flatShading: true }),
             leafDark: new MeshStandardMaterial({ color: c.leafDark, roughness: 0.85, flatShading: true }),
+            snow: snowy
+                ? new MeshStandardMaterial({ color: dusk ? '#d2e2e7' : '#fafdff', roughness: 0.92, flatShading: true })
+                : null,
             ground: new CircleGeometry(220, 48),
             patchGeo: new CircleGeometry(1, 24),
             trunkGeo: new CylinderGeometry(0.16, 0.22, 1.1, 8),
             roundGeo: new IcosahedronGeometry(1, 0),
             coneGeo: new ConeGeometry(0.95, 2.2, 7),
         }),
-        [c],
+        [c, dusk, snowy],
     );
 
     return (
@@ -108,9 +183,27 @@ export function Garden({ groundY, dusk = false }: { groundY: number; dusk?: bool
                                 position={[0.45, 1.45, 0.3]}
                                 scale={0.6}
                             />
+                            {r.snow ? (
+                                <mesh
+                                    geometry={r.roundGeo}
+                                    material={r.snow}
+                                    position={[0, 2.55, 0]}
+                                    scale={[0.78, 0.2, 0.78]}
+                                />
+                            ) : null}
                         </>
                     ) : (
-                        <mesh geometry={r.coneGeo} material={r.leafDark} position={[0, 2.0, 0]} />
+                        <>
+                            <mesh geometry={r.coneGeo} material={r.leafDark} position={[0, 2.0, 0]} />
+                            {r.snow ? (
+                                <mesh
+                                    geometry={r.roundGeo}
+                                    material={r.snow}
+                                    position={[0, 2.86, 0]}
+                                    scale={[0.56, 0.17, 0.56]}
+                                />
+                            ) : null}
+                        </>
                     )}
                 </group>
             ))}

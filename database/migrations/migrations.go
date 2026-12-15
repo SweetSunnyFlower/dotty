@@ -26,6 +26,7 @@ var All = []db.Migration{
 	{Name: "0001_01_01_000017_create_sandbox_sessions_table", Run: createSandboxSessionsTable},
 	{Name: "0001_01_01_000018_create_code_runs_table", Run: createCodeRunsTable},
 	{Name: "0001_01_01_000019_create_ai_usages_table", Run: createAIUsagesTable},
+	{Name: "0001_01_01_000020_add_season_to_workspaces_table", Run: addSeasonToWorkspacesTable},
 }
 
 func uuidID(table *schema.Blueprint) {

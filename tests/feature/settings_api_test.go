@@ -34,6 +34,7 @@ func TestWorkspaceSettingsReadUpdateAndDelete(t *testing.T) {
 	signed(client, userID, http.MethodGet, uri).GetJSON(uri).
 		AssertOK().
 		AssertJSONPath("settings.name", "设置办公室").
+		AssertJSONPath("settings.season", "summer").
 		AssertJSONPath("settings.perRunCapCents", 200).
 		AssertJSONPath("settings.today.spentCents", 125.5).
 		AssertJSONPath("settings.today.engineeringCents", 75.25).
@@ -42,23 +43,35 @@ func TestWorkspaceSettingsReadUpdateAndDelete(t *testing.T) {
 	signed(client, userID, http.MethodPatch, uri).PatchJSON(uri, map[string]any{
 		"name":                "新办公室",
 		"icon":                "🚀",
+		"season":              "winter",
 		"dailySpendCap":       12.5,
 		"dailyEngineeringCap": 20,
 		"dailyTaskCap":        80,
 		"timezone":            "Asia/Shanghai",
 	}).AssertOK()
 
-	var name string
+	var name, season string
 	var spendCap, engineeringCap, taskCap int
 	if err := db.From(client.Context()).QueryRowContext(client.Context(),
-		`select name, daily_spend_cap_cents, daily_engineering_cap_cents, daily_task_cap
+		`select name, season, daily_spend_cap_cents, daily_engineering_cap_cents, daily_task_cap
 		 from workspaces where id = $1::uuid`, workspaceID,
-	).Scan(&name, &spendCap, &engineeringCap, &taskCap); err != nil {
+	).Scan(&name, &season, &spendCap, &engineeringCap, &taskCap); err != nil {
 		t.Fatal(err)
 	}
-	if name != "新办公室" || spendCap != 1250 || engineeringCap != 2000 || taskCap != 80 {
-		t.Fatalf("workspace was not updated: %q %d %d %d", name, spendCap, engineeringCap, taskCap)
+	if name != "新办公室" || season != "winter" || spendCap != 1250 || engineeringCap != 2000 || taskCap != 80 {
+		t.Fatalf("workspace was not updated: %q %q %d %d %d", name, season, spendCap, engineeringCap, taskCap)
 	}
+	signed(client, userID, http.MethodGet, uri).GetJSON(uri).
+		AssertOK().
+		AssertJSONPath("settings.season", "winter")
+	officeURI := "/api/v1/workspaces/" + workspaceID + "/office"
+	signed(client, userID, http.MethodGet, officeURI).GetJSON(officeURI).
+		AssertOK().
+		AssertJSONPath("workspace.season", "winter")
+	signed(client, userID, http.MethodPatch, uri).PatchJSON(uri, map[string]any{
+		"name": "新办公室", "icon": "🚀", "season": "monsoon",
+		"dailySpendCap": 12.5, "dailyEngineeringCap": 20, "dailyTaskCap": 80, "timezone": "Asia/Shanghai",
+	}).AssertUnprocessable()
 	timeZone, err := db.SelectOne[string](client.Context(),
 		`select timezone from users where id = cast(? as uuid)`,
 		userID,
@@ -97,7 +110,7 @@ func TestWorkspaceSettingsAreOwnerScoped(t *testing.T) {
 	signed(client, otherID, http.MethodGet, uri).GetJSON(uri).AssertNotFound()
 	signed(client, otherID, http.MethodPatch, uri).
 		PatchJSON(uri, map[string]any{
-			"name": "越权", "icon": "🏢", "dailySpendCap": 1,
+			"name": "越权", "icon": "🏢", "season": "summer", "dailySpendCap": 1,
 			"dailyEngineeringCap": 1, "dailyTaskCap": 1, "timezone": "UTC",
 		}).
 		AssertNotFound()

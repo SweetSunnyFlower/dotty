@@ -7,6 +7,7 @@ type Workspace struct {
 	OwnerID                  string    `json:"ownerId"`
 	Name                     string    `json:"name"`
 	Icon                     string    `json:"icon" db:",default"`
+	Season                   string    `json:"season" db:",default"`
 	DailySpendCapCents       int       `json:"dailySpendCapCents" db:",default"`
 	DailyEngineeringCapCents int       `json:"dailyEngineeringCapCents" db:",default"`
 	DailyTaskCap             int       `json:"dailyTaskCap" db:",default"`

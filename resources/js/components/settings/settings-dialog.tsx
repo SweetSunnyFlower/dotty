@@ -29,7 +29,7 @@ function useMediaQuery(query: string) {
 }
 
 export function SettingsDialog() {
-    const { settingsTab, closeSettings, canEdit, snapshot } = useOffice();
+    const { settingsTab, closeSettings, canEdit, snapshot, setSeasonPreview } = useOffice();
     const open = settingsTab !== null && canEdit;
     const [everOpened, setEverOpened] = useState(false);
     const [tab, setTab] = useState<Tab>('workspace');
@@ -90,7 +90,10 @@ export function SettingsDialog() {
                     <Tabs
                         orientation={desktop ? 'vertical' : 'horizontal'}
                         value={tab}
-                        onValueChange={(value) => setTab(value as Tab)}
+                        onValueChange={(value) => {
+                            setTab(value as Tab);
+                            if (value !== 'workspace') setSeasonPreview(null);
+                        }}
                         className="min-h-0 flex-1 gap-0 overflow-hidden"
                     >
                         <TabsList

@@ -24,6 +24,7 @@ import (
 type UpdateInput struct {
 	Name                string          `json:"name"`
 	Icon                string          `json:"icon"`
+	Season              string          `json:"season"`
 	DailySpendCap       numeric.Decimal `json:"dailySpendCap"`
 	DailyEngineeringCap numeric.Decimal `json:"dailyEngineeringCap"`
 	DailyTaskCap        int             `json:"dailyTaskCap"`
@@ -34,6 +35,7 @@ func (f *UpdateInput) Rules() validation.Rules {
 	return validation.For(f,
 		rule.Field(&f.Name, rule.Required, rule.Max(60)).Label("工作空间名称"),
 		rule.Field(&f.Icon, rule.Required, rule.Max(16)).Label("图标"),
+		rule.Field(&f.Season, rule.Required, rule.In("spring", "summer", "autumn", "winter")).Label("季节主题"),
 		rule.Field(&f.DailySpendCap, rule.Required, rule.Min(0), rule.Max(1000)).Label("费用上限"),
 		rule.Field(&f.DailyEngineeringCap, rule.Required, rule.Min(0), rule.Max(1000)).Label("工程上限"),
 		rule.Field(&f.DailyTaskCap, rule.Integer, rule.Between(0, 1000)).Label("任务上限"),
@@ -84,6 +86,7 @@ func Update(r *web.Request) *web.Response {
 		if err := model.Update(ctx, workspace, db.Values{
 			"name":                        input.Name,
 			"icon":                        input.Icon,
+			"season":                      input.Season,
 			"daily_spend_cap_cents":       decimalCents(input.DailySpendCap),
 			"daily_engineering_cap_cents": decimalCents(input.DailyEngineeringCap),
 			"daily_task_cap":              input.DailyTaskCap,

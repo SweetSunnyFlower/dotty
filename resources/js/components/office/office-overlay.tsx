@@ -47,7 +47,7 @@ export function OfficeOverlay() {
     const n = floors.length;
 
     return (
-        <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden={false}>
+        <div className="pointer-events-none absolute inset-0 z-[2] overflow-hidden" aria-hidden={false}>
             {floors.map((dept, i) => {
                 // Only floors inside the elevator window get avatars and labels (and their animations).
                 const b = n - 1 - i;

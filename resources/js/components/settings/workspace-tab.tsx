@@ -10,6 +10,7 @@ import { inputClass, labelClass } from '@/components/team/form-bits';
 import { cn } from '@/lib/utils';
 import { LoadingLabel, Skeleton } from '@/components/ui/skeleton';
 import type { WorkspaceSettings } from '@/lib/office/types';
+import { SeasonPicker } from './season-picker';
 
 const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 
@@ -55,10 +56,12 @@ export function WorkspaceTab() {
 }
 
 function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; settings: WorkspaceSettings }) {
+    const { setSeasonPreview } = useOffice();
     const initial = useMemo(
         () => ({
             name: settings.name,
             icon: settings.icon,
+            season: settings.season,
             dailySpendCap: (settings.dailySpendCapCents / 100).toFixed(2),
             dailyEngineeringCap: (settings.dailyEngineeringCapCents / 100).toFixed(2),
             dailyTaskCap: String(settings.dailyTaskCap),
@@ -76,6 +79,7 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
         allErrors.form,
         form.errors.name,
         form.errors.icon,
+        form.errors.season,
         form.errors.dailySpendCap,
         form.errors.dailyEngineeringCap,
         form.errors.dailyTaskCap,
@@ -90,16 +94,21 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
     useEffect(() => {
         form.setDefaults(initial);
         form.setData({ ...initial });
+        setSeasonPreview(null);
+        return () => setSeasonPreview(null);
         // The server settings prop is the source of truth after every save.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [initial]);
+    }, [initial, setSeasonPreview]);
 
     const save = (e: React.FormEvent) => {
         e.preventDefault();
         form.patch(`/workspace/${workspaceId}/settings`, {
             preserveState: true,
             preserveScroll: true,
-            onSuccess: () => toast.success('工作空间已保存'),
+            onSuccess: () => {
+                setSeasonPreview(null);
+                toast.success('工作空间已保存');
+            },
             onError: (errors) => {
                 const first = Object.values(errors)[0];
                 if (first) toast.error('保存失败', { description: String(first) });
@@ -112,7 +121,9 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
         <div className="flex flex-col gap-6 px-6 py-5">
             <div>
                 <h3 className="text-[17px] font-extrabold">工作空间</h3>
-                <p className="text-[13px] text-ink-muted">设置名称、每日额度和时区。每日额度按你的时区在午夜重置。</p>
+                <p className="text-[13px] text-ink-muted">
+                    设置名称、季节主题、每日额度和时区。每日额度按你的时区在午夜重置。
+                </p>
             </div>
 
             <form onSubmit={save} className="flex flex-col gap-6">
@@ -131,6 +142,22 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
                         <span className={labelClass}>名称</span>
                         <Input value={form.data.name} onChange={set('name')} maxLength={60} className={inputClass} />
                     </label>
+                </section>
+
+                <section className="flex flex-col gap-3">
+                    <div>
+                        <h4 className="text-[14px] font-bold">季节主题</h4>
+                        <p className="mt-0.5 text-[12.5px] text-ink-muted">
+                            为这个工作空间选择一个季节。点击后会立即预览，保存后生效。
+                        </p>
+                    </div>
+                    <SeasonPicker
+                        value={form.data.season}
+                        onChange={(season) => {
+                            form.setData('season', season);
+                            setSeasonPreview(season);
+                        }}
+                    />
                 </section>
 
                 <section className="flex flex-col gap-3">
@@ -201,7 +228,14 @@ function WorkspaceForm({ workspaceId, settings }: { workspaceId: string; setting
                         {pending ? <Loader2 className="size-3.5 animate-spin" /> : null} 保存修改
                     </button>
                     {dirty && !pending ? (
-                        <button type="button" onClick={() => form.setData({ ...initial })} className="fn-pill px-3">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                form.setData({ ...initial });
+                                setSeasonPreview(null);
+                            }}
+                            className="fn-pill px-3"
+                        >
                             撤销
                         </button>
                     ) : null}

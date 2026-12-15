@@ -1,5 +1,6 @@
 import type { PreviewCall, PrPreview } from '@/lib/approvals/describe';
 import type { AccessPreview } from '@/lib/integrations/app-access';
+import type { Season } from '@/lib/office/seasons';
 
 // Office view-model types returned by the Laravel for Go application. The read-only demo uses
 // mock data, while live workspaces are filled from the framework models.
@@ -19,6 +20,7 @@ export interface Workspace {
     id: string;
     name: string;
     icon: string;
+    season: Season;
     ownerHandle: string;
 }
 
@@ -149,6 +151,7 @@ export interface OfficeSnapshot {
 export interface WorkspaceSettings {
     name: string;
     icon: string;
+    season: Season;
     dailySpendCapCents: number;
     dailyEngineeringCapCents: number;
     perRunCapCents: number;

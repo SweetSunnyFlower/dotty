@@ -77,6 +77,8 @@
     /* Dotty field-notes palette — see DESIGN.md */
     --paper: #e3dccb;
     --lawn: #8cc15d;
+    --lawn-highlight: rgb(255 255 255 / 0.07);
+    --lawn-shade: rgb(40 90 20 / 0.08);
     --night: #20263d;
     --field: #fbf7f0; /* text inputs, cards inside panels */
     --lip: #2b2620; /* hard bottom edge under sticker buttons/cards */
@@ -138,6 +140,8 @@
     --hairline: #3d3830;
     --honey: #5e4a26;
     --lawn: #35592b;
+    --lawn-highlight: rgb(255 255 255 / 0.06);
+    --lawn-shade: rgb(8 25 8 / 0.16);
     --night: #12151f;
     --field: #1a1815;
     --lip: #0b0a08;
@@ -175,6 +179,48 @@
     --sidebar-accent-foreground: var(--ink);
     --sidebar-border: var(--hairline);
     --sidebar-ring: #7fa4ef;
+}
+
+/* Workspace seasons. Summer keeps the original Dotty lawn; the others tint both page and 3D garden. */
+[data-season='spring'] {
+    --lawn: #c3dfb1;
+    --lawn-highlight: rgb(255 255 255 / 0.18);
+    --lawn-shade: rgb(81 139 82 / 0.11);
+}
+[data-season='summer'] {
+    --lawn: #8cc15d;
+    --lawn-highlight: rgb(255 255 255 / 0.07);
+    --lawn-shade: rgb(40 90 20 / 0.08);
+}
+[data-season='autumn'] {
+    --lawn: #d4ae59;
+    --lawn-highlight: rgb(255 244 206 / 0.15);
+    --lawn-shade: rgb(130 78 27 / 0.12);
+}
+[data-season='winter'] {
+    --lawn: #c7dbe2;
+    --lawn-highlight: rgb(255 255 255 / 0.28);
+    --lawn-shade: rgb(68 105 122 / 0.11);
+}
+.dark [data-season='spring'] {
+    --lawn: #486247;
+    --lawn-highlight: rgb(213 242 224 / 0.1);
+    --lawn-shade: rgb(9 27 17 / 0.18);
+}
+.dark [data-season='summer'] {
+    --lawn: #35592b;
+    --lawn-highlight: rgb(255 255 255 / 0.06);
+    --lawn-shade: rgb(8 25 8 / 0.16);
+}
+.dark [data-season='autumn'] {
+    --lawn: #675027;
+    --lawn-highlight: rgb(255 218 155 / 0.09);
+    --lawn-shade: rgb(29 16 5 / 0.2);
+}
+.dark [data-season='winter'] {
+    --lawn: #344b55;
+    --lawn-highlight: rgb(226 244 250 / 0.11);
+    --lawn-shade: rgb(5 17 25 / 0.23);
 }
 
 @layer base {
@@ -231,8 +277,9 @@
 .lawn-bg {
     background-color: var(--lawn);
     background-image:
-        radial-gradient(60% 45% at 18% 25%, rgb(255 255 255 / 0.07), transparent 70%),
-        radial-gradient(55% 50% at 85% 80%, rgb(40 90 20 / 0.08), transparent 70%);
+        radial-gradient(60% 45% at 18% 25%, var(--lawn-highlight), transparent 70%),
+        radial-gradient(55% 50% at 85% 80%, var(--lawn-shade), transparent 70%);
+    transition: background-color 450ms ease;
 }
 
 .paper-bg {
@@ -243,6 +290,109 @@
     background-size:
         14px 14px,
         100% 100%;
+}
+
+/* Light seasonal weather drawn over the WebGL garden and underneath avatars and controls. */
+.season-weather {
+    contain: strict;
+}
+.season-particle {
+    position: absolute;
+    top: 0;
+    left: var(--x);
+    display: block;
+    opacity: 0;
+    will-change: transform, opacity;
+    animation-delay: var(--delay);
+    animation-duration: var(--duration);
+    animation-iteration-count: infinite;
+    animation-timing-function: linear;
+}
+.season-weather[data-weather='spring'] .season-particle {
+    width: var(--width);
+    height: var(--length);
+    border-radius: 999px;
+    background: linear-gradient(to bottom, rgb(91 143 158 / 0), rgb(114 168 184 / 0.88));
+    filter: drop-shadow(0 0 1px rgb(246 254 255 / 0.78));
+    animation-name: season-rain;
+}
+.season-weather[data-weather='autumn'] .season-particle {
+    width: var(--width);
+    height: var(--length);
+    border-radius: 88% 0 88% 0;
+    background: var(--leaf-color);
+    box-shadow:
+        inset 1px 1px 0 rgb(255 238 178 / 0.22),
+        inset -1px -1px 0 rgb(91 42 8 / 0.22);
+    filter: drop-shadow(0 1px 1px rgb(82 42 10 / 0.28));
+    animation-name: season-leaf;
+}
+.season-weather[data-weather='winter'] .season-particle {
+    width: var(--width);
+    height: var(--length);
+    border-radius: 50%;
+    background: rgb(255 255 255 / 0.96);
+    box-shadow:
+        0 0 5px rgb(255 255 255 / 0.7),
+        0 1px 2px rgb(56 87 103 / 0.22);
+    animation-name: season-snow;
+}
+
+@keyframes season-rain {
+    0% {
+        opacity: 0;
+        transform: translate3d(0, -14vh, 0) rotate(13deg);
+    }
+    12% {
+        opacity: var(--opacity);
+    }
+    86% {
+        opacity: var(--opacity);
+    }
+    100% {
+        opacity: 0;
+        transform: translate3d(var(--drift), 116vh, 0) rotate(13deg);
+    }
+}
+@keyframes season-leaf {
+    0% {
+        opacity: 0;
+        transform: translate3d(0, -12vh, 0) rotate(0deg) rotateY(0deg);
+    }
+    9% {
+        opacity: var(--opacity);
+    }
+    50% {
+        opacity: var(--opacity);
+        transform: translate3d(var(--drift-mid), 52vh, 0) rotate(var(--spin-mid)) rotateY(180deg);
+    }
+    90% {
+        opacity: var(--opacity);
+    }
+    100% {
+        opacity: 0;
+        transform: translate3d(var(--drift), 114vh, 0) rotate(var(--spin)) rotateY(360deg);
+    }
+}
+@keyframes season-snow {
+    0% {
+        opacity: 0;
+        transform: translate3d(0, -12vh, 0) rotate(0deg);
+    }
+    10% {
+        opacity: var(--opacity);
+    }
+    50% {
+        opacity: var(--opacity);
+        transform: translate3d(var(--drift-mid), 52vh, 0) rotate(var(--spin-mid));
+    }
+    90% {
+        opacity: var(--opacity);
+    }
+    100% {
+        opacity: 0;
+        transform: translate3d(var(--drift), 114vh, 0) rotate(var(--spin));
+    }
 }
 
 @keyframes fn-pulse {
@@ -274,6 +424,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+    .season-weather {
+        display: none;
+    }
     .fn-pulse {
         animation: none;
     }

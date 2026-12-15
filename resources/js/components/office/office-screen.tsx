@@ -29,7 +29,7 @@ export function OfficeScreen({ snapshot }: { snapshot: OfficeSnapshot }) {
 }
 
 function OfficeLayout() {
-    const { snapshot, revealSection, canEdit, openEditor, openReply, openSettings } = useOffice();
+    const { snapshot, activeSeason, revealSection, canEdit, openEditor, openReply, openSettings } = useOffice();
 
     // Deep link to settings channels, then tidy the URL.
     useEffect(() => {
@@ -90,7 +90,10 @@ function OfficeLayout() {
     }, [revealSection, canEdit, openEditor, openReply]);
 
     return (
-        <main className="lawn-bg relative flex min-h-dvh flex-col gap-3 p-3 lg:block lg:h-dvh lg:overflow-hidden lg:p-0">
+        <main
+            data-season={activeSeason}
+            className="lawn-bg relative flex min-h-dvh flex-col gap-3 p-3 lg:block lg:h-dvh lg:overflow-hidden lg:p-0"
+        >
             {/* Scene layer: full-bleed on desktop, a tall block on small screens */}
             <div className="relative order-2 lg:order-none h-[68vh] overflow-hidden rounded-[14px] lg:absolute lg:inset-0 lg:h-auto lg:rounded-none">
                 <PanelBoundary label="3D 办公室">
